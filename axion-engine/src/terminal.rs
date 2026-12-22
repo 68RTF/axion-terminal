@@ -14,6 +14,9 @@ use crate::grid::Grid;
 use crate::parser::{decode_utf8_inline, CsiParams, Parser, Perform};
 use crate::snapshot::{CursorShape, CursorSnapshot, RenderSnapshot};
 
+const MAX_RESPONSE_BYTES: usize = 65_536;
+const MAX_TITLE_BYTES: usize = 1024;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Charset {
     #[default]
@@ -107,6 +110,8 @@ pub struct TerminalState {
     pub scroll_bottom: usize,
 
     pub saved_primary: SavedCursor,
+    // While on the alternate screen the saved insertion can be just past the margin.
+    saved_primary_after_edge: bool,
     pub saved_alt: SavedCursor,
 
     pub g0: Charset,
@@ -159,6 +164,7 @@ impl TerminalState {
             scroll_top: 0,
             scroll_bottom: rows - 1,
             saved_primary: SavedCursor::default(),
+            saved_primary_after_edge: false,
             saved_alt: SavedCursor::default(),
             g0: Charset::Ascii,
             g1: Charset::Ascii,
@@ -332,11 +338,16 @@ impl TerminalState {
         let is_alt = self.is_alt();
         if is_wrap {
             let row = self.cursor_row;
-            if is_alt {
-                self.alt.visible_meta_mut(row).set_wrapped(true);
-            } else {
-                self.primary.visible_meta_mut(row).set_wrapped(true);
+            // Only a wide glyph can wrap before the last cell is filled.
+            let cols = self.cols();
+            let grid = if is_alt { &mut self.alt } else { &mut self.primary };
+            let padded = !self.wrap_next && grid.visible_cell(row, cols - 1).is_empty();
+            let meta = grid.visible_meta_mut(row);
+            if padded {
+                // Editing (e.g. DCH) can leave len at the old high-water mark.
+                meta.len = meta.len.min((cols - 1) as u16);
             }
+            meta.set_wrap_padding(padded);
         }
         self.wrap_next = false;
         self.last_cell_pos = None;
@@ -423,6 +434,7 @@ impl TerminalState {
             self.save_cursor();
         }
         if !self.is_alt() {
+            self.saved_primary_after_edge = save_cur && self.wrap_next;
             self.modes.insert(TerminalModes::ALT_SCREEN);
             self.scroll_top = 0;
             self.scroll_bottom = self.rows() - 1;
@@ -448,6 +460,7 @@ impl TerminalState {
             self.last_was_ri_odd = false;
             if restore_cur {
                 self.restore_cursor();
+                self.wrap_next = self.saved_primary_after_edge && self.saved_primary.auto_wrap;
             }
             self.damage.mark_all_dirty();
         }
@@ -543,20 +556,25 @@ impl TerminalState {
         }
 
         if self.is_alt() {
-            let (pcx, pcy) = self.primary.resize_reflow(
-                new_cols,
-                new_rows,
-                self.saved_primary.col,
-                self.saved_primary.row,
+            // The hidden primary screen has the same insertion-point
+            // semantics as the active one, including delayed autowrap.
+            let saved = &mut self.saved_primary;
+            let insertion_col = saved.col.saturating_add(usize::from(self.saved_primary_after_edge));
+            let (pcx, pcy) = self.primary.resize_reflow_at(
+                new_cols, new_rows, insertion_col, saved.row,
             );
-            self.saved_primary.col = pcx;
-            self.saved_primary.row = pcy;
-            let (acx, acy) =
-                self.alt
-                    .resize_no_reflow(new_cols, new_rows, self.cursor_col, self.cursor_row);
+            self.saved_primary_after_edge = pcx == new_cols;
+            saved.col = pcx.min(new_cols - 1);
+            saved.row = pcy;
+            // The alternate viewport still crops. Preserve an insertion exactly
+            // at its new edge, but never wrap on behalf of discarded content.
+            let insertion_col = self.cursor_col.saturating_add(usize::from(self.wrap_next));
+            let (acx, acy) = self.alt.resize_no_reflow(
+                new_cols, new_rows, insertion_col, self.cursor_row,
+            );
             self.cursor_col = acx;
             self.cursor_row = acy;
-            self.wrap_next = false;
+            self.wrap_next = insertion_col == new_cols && self.modes.contains(TerminalModes::AUTO_WRAP);
         } else {
             let insertion_col = self.cursor_col.saturating_add(usize::from(self.wrap_next));
             let (pcx, pcy) = self.primary.resize_reflow_at(
@@ -741,6 +759,13 @@ impl TerminalState {
         }
     }
 
+    #[inline(always)]
+    fn push_response(&mut self, bytes: &[u8]) {
+        if self.response_buf.len().saturating_add(bytes.len()) <= MAX_RESPONSE_BYTES {
+            self.response_buf.extend_from_slice(bytes);
+        }
+    }
+
     fn full_reset(&mut self) {
         let cols = self.cols();
         let rows = self.rows();
@@ -753,15 +778,20 @@ impl TerminalState {
         self.semantic_zone = 0;
         self.cursor_col = 0;
         self.cursor_row = 0;
+        self.cursor_shape = CursorShape::Block;
         self.wrap_next = false;
         self.scroll_top = 0;
         self.scroll_bottom = rows - 1;
+        self.saved_primary = SavedCursor::default();
+        self.saved_primary_after_edge = false;
+        self.saved_alt = SavedCursor::default();
         self.g0 = Charset::Ascii;
         self.g1 = Charset::Ascii;
         self.shift_out = false;
         self.last_char = None;
         self.last_cell_pos = None;
         self.last_was_ri_odd = false;
+        self.title.clear();
         self.primary.clear_viewport(Cell::EMPTY, &mut self.damage);
         self.alt.clear_viewport(Cell::EMPTY, &mut self.damage);
         self.tab_stops.clear();
@@ -769,6 +799,9 @@ impl TerminalState {
         for c in (8..cols).step_by(8) {
             self.tab_stops[c] = true;
         }
+        self.gc_styles();
+        self.gc_graphemes();
+        self.gc_hyperlinks();
         self.damage.mark_all_dirty();
     }
 
@@ -1652,7 +1685,7 @@ impl Perform for TerminalState {
             (0, 0, b'n') => {
                 // DSR (Device Status Report)
                 match params.param(0, 0) {
-                    5 => self.response_buf.extend_from_slice(b"\x1b[0n"),
+                    5 => self.push_response(b"\x1b[0n"),
                     6 => {
                         use std::io::Write;
                         let r = if self.modes.contains(TerminalModes::ORIGIN) {
@@ -1661,7 +1694,13 @@ impl Perform for TerminalState {
                             self.cursor_row + 1
                         };
                         let c = self.cursor_col + 1;
-                        let _ = write!(&mut self.response_buf, "\x1b[{};{}R", r, c);
+                        let mut tmp = [0u8; 32];
+                        let total = tmp.len();
+                        let mut cur = &mut tmp[..];
+                        if write!(&mut cur, "\x1b[{};{}R", r, c).is_ok() {
+                            let used = total - cur.len();
+                            self.push_response(&tmp[..used]);
+                        }
                     }
                     _ => {}
                 }
@@ -1669,12 +1708,12 @@ impl Perform for TerminalState {
             (0, 0, b'c') => {
                 // DA1
                 if params.param(0, 0) == 0 {
-                    self.response_buf.extend_from_slice(b"\x1b[?62;22c");
+                    self.push_response(b"\x1b[?62;22c");
                 }
             }
             (b'>', 0, b'c') => {
                 // DA2
-                self.response_buf.extend_from_slice(b"\x1b[>1;10;0c");
+                self.push_response(b"\x1b[>1;10;0c");
             }
             (0, 1, b'q') if params.intermediates[0] == b' ' => {
                 // DECSCUSR
@@ -1750,7 +1789,15 @@ impl Perform for TerminalState {
             b"0" | b"2" => {
                 if let Ok(s) = std::str::from_utf8(payload) {
                     self.title.clear();
-                    self.title.push_str(s);
+                    for ch in s.chars() {
+                        if ch.is_control() {
+                            continue;
+                        }
+                        if self.title.len() + ch.len_utf8() > MAX_TITLE_BYTES {
+                            break;
+                        }
+                        self.title.push(ch);
+                    }
                 }
             }
             b"8" => {
@@ -1891,14 +1938,14 @@ fn parse_extended_color_slice(
                 && ((is_sub_mask >> (idx + 2)) & 1) != 0
                 && ((is_sub_mask >> (idx + 5)) & 1) != 0
             {
-                let r = unsafe { *values.get_unchecked(idx + 3) } as u8;
-                let g = unsafe { *values.get_unchecked(idx + 4) } as u8;
-                let b = unsafe { *values.get_unchecked(idx + 5) } as u8;
+                let r = unsafe { *values.get_unchecked(idx + 3) }.min(255) as u8;
+                let g = unsafe { *values.get_unchecked(idx + 4) }.min(255) as u8;
+                let b = unsafe { *values.get_unchecked(idx + 5) }.min(255) as u8;
                 Some((PackedColor::rgb(r, g, b), 6))
             } else if idx + 4 < len {
-                let r = unsafe { *values.get_unchecked(idx + 2) } as u8;
-                let g = unsafe { *values.get_unchecked(idx + 3) } as u8;
-                let b = unsafe { *values.get_unchecked(idx + 4) } as u8;
+                let r = unsafe { *values.get_unchecked(idx + 2) }.min(255) as u8;
+                let g = unsafe { *values.get_unchecked(idx + 3) }.min(255) as u8;
+                let b = unsafe { *values.get_unchecked(idx + 4) }.min(255) as u8;
                 Some((PackedColor::rgb(r, g, b), 5))
             } else {
                 None

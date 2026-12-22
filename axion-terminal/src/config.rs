@@ -130,7 +130,7 @@ impl Default for BackgroundConfig {
             align_x: 1.0,
             align_y: 0.5,
             sync_load: false,
-            downscale_max_dim: 0,
+            downscale_max_dim: 4096,
         }
     }
 }

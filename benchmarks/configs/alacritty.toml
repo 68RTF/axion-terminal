@@ -1,0 +1,21 @@
+[font]
+size = 11.0
+
+[font.normal]
+family = "JetBrains Mono"
+style = "Regular"
+
+[scrolling]
+history = 10000
+
+[window]
+dimensions = { columns = 120, lines = 36 }
+padding = { x = 0, y = 0 }
+dynamic_padding = false
+
+[cursor]
+style = { blinking = "Never" }
+
+[colors.primary]
+background = "#1e1e2e"
+foreground = "#cdd6f4"

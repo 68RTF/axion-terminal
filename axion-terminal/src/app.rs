@@ -14,7 +14,7 @@ use crate::background::AsyncBackground;
 use crate::color::Palette;
 use crate::config::{AppConfig, BackgroundConfig, SchedulingPolicy};
 use crate::font::FontEngine;
-use crate::input::{encode_focus, encode_key, encode_mouse_sgr, encode_paste, TerminalAction};
+use crate::input::{encode_focus, encode_key_with_fallback, encode_mouse_sgr, encode_paste, TerminalAction};
 use crate::pty::PtyChild;
 use crate::reference::render_reference_rgba;
 use crate::renderer::{RenderFrameParams, Renderer};
@@ -286,7 +286,6 @@ fn run_pty_or_interactive(opts: RunOptions) -> Result<(), String> {
         win.state.scale_changed = false;
     }
     let (mut phys_w, mut phys_h) = win.state.physical_size();
-    if phys_w > 65535 || phys_h > 65535 { return Err("configured size exceeds PTY winsize".into()); }
     let (mut cols, mut rows) = grid_dims_for_pixels(
         phys_w,
         phys_h,
@@ -314,13 +313,24 @@ fn run_pty_or_interactive(opts: RunOptions) -> Result<(), String> {
     let pty_child = match early_pty_child.take() {
         Some(p) => {
             if cols != opts.config.window.cols || rows != opts.config.window.rows {
-                p.resize(cols as u16, rows as u16, phys_w as u16, phys_h as u16);
+                p.resize(
+                    cols as u16,
+                    rows as u16,
+                    phys_w.min(u16::MAX as u32) as u16,
+                    phys_h.min(u16::MAX as u32) as u16,
+                );
             }
             Arc::new(p)
         }
         None => Arc::new(
-            PtyChild::spawn(&argv, cols as u16, rows as u16, phys_w as u16, phys_h as u16)
-                .map_err(|e| format!("spawn pty: {e}"))?,
+            PtyChild::spawn(
+                &argv,
+                cols as u16,
+                rows as u16,
+                phys_w.min(u16::MAX as u32) as u16,
+                phys_h.min(u16::MAX as u32) as u16,
+            )
+            .map_err(|e| format!("spawn pty: {e}"))?,
         ),
     };
 
@@ -368,7 +378,13 @@ fn run_pty_or_interactive(opts: RunOptions) -> Result<(), String> {
                                 bytes_cnt.fetch_add(n as u64, Ordering::Relaxed);
                                 let resp = b.feed_bytes(&buf[..n], now);
                                 if !resp.is_empty() {
-                                    p.write_all_nonblock(&resp).map_err(|e| format!("PTY response: {e}"))?;
+                                    match p.write_all_nonblock(&resp) {
+                                        Ok(()) => {}
+                                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                            // Backpressure on child not reading: drop response without killing session.
+                                        }
+                                        Err(e) => return Err(format!("PTY response: {e}")),
+                                    }
                                 }
                             }
                             Err(e) if e.kind()==std::io::ErrorKind::Interrupted => continue,
@@ -408,9 +424,15 @@ fn run_pty_or_interactive(opts: RunOptions) -> Result<(), String> {
     let mut first_text_ns: u64 = 0;
     let mut bg_uploaded_ns: u64 = 0;
     let mut fully_styled_ns: u64 = 0;
+    if is_interactive {
+        win.state.trace_presentations = false;
+    }
+    const MAX_TELEMETRY_SAMPLES: usize = 16_384;
     let mut frame_preps: Vec<u64> = Vec::with_capacity(256);
     let mut frame_totals: Vec<u64> = Vec::with_capacity(256);
     let mut gpu_execs: Vec<u64> = Vec::with_capacity(256);
+    let mut frame_ring_idx: usize = 0;
+    let mut gpu_ring_idx: usize = 0;
 
     let alloc_before = alloc_stats_snapshot();
 
@@ -493,7 +515,6 @@ fn run_pty_or_interactive(opts: RunOptions) -> Result<(), String> {
         if need_resize {
             win.apply_viewport();
             let (nw, nh) = win.state.physical_size();
-            if nw > 65535 || nh > 65535 { return Err("resized surface exceeds PTY winsize".into()); }
             if nw != phys_w || nh != phys_h {
                 phys_w = nw;
                 phys_h = nh;
@@ -514,7 +535,12 @@ fn run_pty_or_interactive(opts: RunOptions) -> Result<(), String> {
                     let mut t = bridge.term.lock();
                     t.resize(cols, rows);
                 }
-                pty_child.resize(cols as u16, rows as u16, phys_w as u16, phys_h as u16);
+                pty_child.resize(
+                    cols as u16,
+                    rows as u16,
+                    phys_w.min(u16::MAX as u32) as u16,
+                    phys_h.min(u16::MAX as u32) as u16,
+                );
                 selection = None;
                 viewport_offset = 0;
             }
@@ -545,7 +571,7 @@ fn run_pty_or_interactive(opts: RunOptions) -> Result<(), String> {
             }
             scheduler.note_input();
             let modes = bridge.modes();
-            let action = encode_key(ev.sym, &ev.utf8, ev.mods, modes);
+            let action = encode_key_with_fallback(ev.sym, ev.fallback_sym, &ev.utf8, ev.mods, modes);
             handle_terminal_action(
                 action,
                 &pty_child,
@@ -733,45 +759,63 @@ fn run_pty_or_interactive(opts: RunOptions) -> Result<(), String> {
             && scheduler.can_commit(win.state.frame_callback_pending, now));
         if want_render && can_draw {
             if bridge.try_pull_snapshot(&mut snap, viewport_offset, opts.config.render.bsu_timeout_ms).is_none() {
-                continue;
-            }
-            let needs = force_full
-                || bg_ready_now
-                || snapshot_needs_render(&snap, prev_cursor, prev_reverse);
-            if needs {
-                let st = renderer.render_frame(RenderFrameParams {
-                    win: &mut win,
-                    snap: &snap,
-                    font: &mut font,
-                    atlas: &mut atlas,
-                    palette: &palette,
-                    bg: bg.as_mut(),
-                    selection,
-                    pad_x: opts.config.window.padding_x,
-                    pad_y: opts.config.window.padding_y,
-                    force_full,
-                    request_frame_cb: scheduler.should_request_frame_cb(now),
-                })?;
-                scheduler.on_commit(st.commit_ns);
-                prev_cursor = Some(snap.cursor);
-                prev_reverse = Some(snap.reverse_video);
-                force_full = false;
-                frames_rendered += 1;
-                if !is_interactive {
-                frame_preps.push(st.prep_us);
-                frame_totals.push(st.total_us);
-                if let Some(g) = st.gpu_exec_us {
-                    gpu_execs.push(g);
+                let started = bridge.sync_started_ns.load(Ordering::Relaxed);
+                let elapsed_ms = now_ns().saturating_sub(started) / 1_000_000;
+                if elapsed_ms < opts.config.render.bsu_timeout_ms {
+                    bsu_timer.arm_oneshot_ms(opts.config.render.bsu_timeout_ms - elapsed_ms);
+                    bsu_armed = true;
                 }
-                }
-                if first_text_ns == 0 && snap_has_non_space(&snap) {
-                    first_text_ns = st.commit_ns;
-                }
-                if st.bg_uploaded_this_frame && bg_uploaded_ns == 0 {
-                    bg_uploaded_ns = st.commit_ns;
-                }
-                if fully_styled_ns == 0 && (!bg_still_loading && !bg.as_ref().map_or(false, |b| b.is_ready())) {
-                    fully_styled_ns = st.commit_ns;
+                // Fall through to poll_fds instead of spinning when BSU starts mid-iteration.
+            } else {
+                let needs = force_full
+                    || bg_ready_now
+                    || snapshot_needs_render(&snap, prev_cursor, prev_reverse);
+                if needs {
+                    let st = renderer.render_frame(RenderFrameParams {
+                        win: &mut win,
+                        snap: &snap,
+                        font: &mut font,
+                        atlas: &mut atlas,
+                        palette: &palette,
+                        bg: bg.as_mut(),
+                        selection,
+                        pad_x: opts.config.window.padding_x,
+                        pad_y: opts.config.window.padding_y,
+                        force_full,
+                        request_frame_cb: scheduler.should_request_frame_cb(now),
+                    })?;
+                    scheduler.on_commit(st.commit_ns);
+                    prev_cursor = Some(snap.cursor);
+                    prev_reverse = Some(snap.reverse_video);
+                    force_full = false;
+                    frames_rendered += 1;
+                    if !is_interactive {
+                        if frame_preps.len() < MAX_TELEMETRY_SAMPLES {
+                            frame_preps.push(st.prep_us);
+                            frame_totals.push(st.total_us);
+                        } else {
+                            frame_preps[frame_ring_idx] = st.prep_us;
+                            frame_totals[frame_ring_idx] = st.total_us;
+                            frame_ring_idx = (frame_ring_idx + 1) % MAX_TELEMETRY_SAMPLES;
+                        }
+                        if let Some(g) = st.gpu_exec_us {
+                            if gpu_execs.len() < MAX_TELEMETRY_SAMPLES {
+                                gpu_execs.push(g);
+                            } else {
+                                gpu_execs[gpu_ring_idx] = g;
+                                gpu_ring_idx = (gpu_ring_idx + 1) % MAX_TELEMETRY_SAMPLES;
+                            }
+                        }
+                    }
+                    if first_text_ns == 0 && snap_has_non_space(&snap) {
+                        first_text_ns = st.commit_ns;
+                    }
+                    if st.bg_uploaded_this_frame && bg_uploaded_ns == 0 {
+                        bg_uploaded_ns = st.commit_ns;
+                    }
+                    if fully_styled_ns == 0 && (!bg_still_loading && !bg.as_ref().map_or(false, |b| b.is_ready())) {
+                        fully_styled_ns = st.commit_ns;
+                    }
                 }
             }
         }
@@ -849,7 +893,7 @@ fn run_pty_or_interactive(opts: RunOptions) -> Result<(), String> {
                 if let Some(hk) = held_key.clone() {
                     scheduler.note_input();
                     let modes = bridge.modes();
-                    let act = encode_key(hk.sym, &hk.utf8, hk.mods, modes);
+                    let act = encode_key_with_fallback(hk.sym, hk.fallback_sym, &hk.utf8, hk.mods, modes);
                     handle_terminal_action(
                         act,
                         &pty_child,
@@ -1040,7 +1084,12 @@ fn handle_terminal_action(
                     *cols = nc;
                     *rows = nr;
                     bridge.term.lock().resize(*cols, *rows);
-                    pty.resize(*cols as u16, *rows as u16, phys_w as u16, phys_h as u16);
+                    pty.resize(
+                        *cols as u16,
+                        *rows as u16,
+                        phys_w.min(u16::MAX as u32) as u16,
+                        phys_h.min(u16::MAX as u32) as u16,
+                    );
                     *selection = None;
                 }
                 *force_full = true;
@@ -2119,5 +2168,30 @@ mod reader_tests {
         assert_eq!(unsafe {libc::poll(&mut p,1,1000)},1);
         assert!(reader.finish().unwrap_err().contains("panicked"));
         assert!(reader.handle.is_none());
+    }
+
+    #[test]
+    fn bsu_contention_arms_timer_instead_of_spinning() {
+        let bridge = TerminalBridge::new(Terminal::new(TerminalConfig {
+            cols: 8,
+            rows: 4,
+            scrollback: 0,
+        }));
+        let bsu_timer = TimerFd::new().unwrap();
+        let mut snap = RenderSnapshot::default();
+        bridge.feed_bytes(b"\x1b[?2026hA", 1);
+        assert!(bridge.try_pull_snapshot(&mut snap, 0, 50).is_none());
+        let started = bridge.sync_started_ns.load(Ordering::Relaxed);
+        let elapsed_ms = now_ns().saturating_sub(started) / 1_000_000;
+        assert!(elapsed_ms < 50);
+        bsu_timer.arm_oneshot_ms(50 - elapsed_ms);
+        let mut p = libc::pollfd {
+            fd: bsu_timer.raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut p, 1, 0) }, 0);
+        assert_eq!(unsafe { libc::poll(&mut p, 1, 200) }, 1);
+        assert!(bsu_timer.drain() > 0);
     }
 }

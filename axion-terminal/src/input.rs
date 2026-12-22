@@ -32,6 +32,24 @@ pub enum TerminalAction {
     None,
 }
 
+fn is_ascii_ctrl_sym(raw_sym: u32) -> bool {
+    matches!(
+        raw_sym,
+        0x41..=0x5a
+            | 0x61..=0x7a
+            | keysyms::KEY_space
+            | keysyms::KEY_at
+            | keysyms::KEY_2
+            | keysyms::KEY_bracketleft
+            | keysyms::KEY_backslash
+            | keysyms::KEY_bracketright
+            | keysyms::KEY_asciicircum
+            | keysyms::KEY_6
+            | keysyms::KEY_underscore
+            | keysyms::KEY_slash
+    )
+}
+
 /// Encode an xkb key press into terminal bytes or local UI action (Copy/Paste/Scroll/Zoom).
 pub fn encode_key(
     sym: xkb::Keysym,
@@ -39,18 +57,35 @@ pub fn encode_key(
     mods: Modifiers,
     modes: TerminalModes,
 ) -> TerminalAction {
+    encode_key_with_fallback(sym, sym, utf8, mods, modes)
+}
+
+/// Encode an xkb key press using a Latin group-0 `fallback_sym` for `Ctrl` shortcuts
+/// when the active layout produces a non-ASCII keysym (e.g. Cyrillic `Ctrl+С` / `Ctrl+Shift+С/М`).
+pub fn encode_key_with_fallback(
+    sym: xkb::Keysym,
+    fallback_sym: xkb::Keysym,
+    utf8: &str,
+    mods: Modifiers,
+    modes: TerminalModes,
+) -> TerminalAction {
     let raw_sym = sym.raw();
+    let ctrl_sym = if mods.ctrl && !is_ascii_ctrl_sym(raw_sym) {
+        fallback_sym.raw()
+    } else {
+        raw_sym
+    };
 
     // Terminal-local shortcuts (Ctrl+Shift+C/V, Shift+PgUp/PgDn, Ctrl+=/Ctrl+-/Ctrl+0)
     if mods.ctrl && mods.shift {
-        match raw_sym {
+        match ctrl_sym {
             keysyms::KEY_C | keysyms::KEY_c => return TerminalAction::CopyClipboard,
             keysyms::KEY_V | keysyms::KEY_v => return TerminalAction::PasteClipboard,
             _ => {}
         }
     }
     if mods.ctrl && !mods.alt {
-        match raw_sym {
+        match ctrl_sym {
             keysyms::KEY_plus | keysyms::KEY_equal | keysyms::KEY_KP_Add => return TerminalAction::ZoomIn,
             keysyms::KEY_minus | keysyms::KEY_KP_Subtract => return TerminalAction::ZoomOut,
             keysyms::KEY_0 | keysyms::KEY_KP_0 => return TerminalAction::ZoomReset,
@@ -103,11 +138,11 @@ pub fn encode_key(
         return TerminalAction::SendBytes(bytes);
     }
 
-    // Ctrl + ASCII letter/punctuation
+    // Ctrl + ASCII letter/punctuation (with Latin group-0 fallback for non-Latin layouts)
     if mods.ctrl {
-        let ctrl_byte = match raw_sym {
-            0x61..=0x7a => Some((raw_sym as u8) - b'a' + 1),
-            0x41..=0x5a => Some((raw_sym as u8) - b'A' + 1),
+        let ctrl_byte = match ctrl_sym {
+            0x61..=0x7a => Some((ctrl_sym as u8) - b'a' + 1),
+            0x41..=0x5a => Some((ctrl_sym as u8) - b'A' + 1),
             keysyms::KEY_space | keysyms::KEY_at | keysyms::KEY_2 => Some(0x00),
             keysyms::KEY_bracketleft => Some(0x1b),
             keysyms::KEY_backslash => Some(0x1c),

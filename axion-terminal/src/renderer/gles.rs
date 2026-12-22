@@ -58,6 +58,8 @@ struct PackedGpuCell {
     style_id: u32,
 }
 
+const _: () = assert!(std::mem::size_of::<PackedGpuCell>() == 8);
+
 #[repr(C)]
 #[derive(Clone, Copy, Default, Pod, Zeroable)]
 struct GpuStyle {
@@ -66,8 +68,11 @@ struct GpuStyle {
     /// bits 0..2: underline style (0=none,1=single,2=double,3=curly,4=dotted,5=dashed)
     /// bit 3: strikethrough, bit 4: overline, bit 5: bg_is_default
     flags: u32,
-    _pad: u32,
+    /// 0 = use `fg_rgba`, non-zero = packed explicit underline RGBA (SGR 58)
+    underline_rgba: u32,
 }
+
+const _: () = assert!(std::mem::size_of::<GpuStyle>() == 16);
 
 const DIRECT_VS: &str = r#"#version 310 es
 precision highp float;
@@ -93,7 +98,7 @@ struct GpuStyle {
     uint fg_rgba;
     uint bg_rgba;
     uint flags;
-    uint _pad;
+    uint underline_rgba;
 };
 struct GpuGlyphMeta {
     uint xy;
@@ -117,6 +122,7 @@ uniform vec2 u_viewport;
 uniform vec2 u_padding;
 uniform vec2 u_cell_size;
 uniform ivec3 u_grid_dims; // columns, rows, live glyph metadata count
+uniform int u_style_count; // live style LUT count
 uniform float u_ascent;
 uniform float u_ul_pos;
 uniform ivec4 u_cursor; // col, row, visible, shape(0=Block,1=UL,2=Bar)
@@ -179,7 +185,14 @@ void main() {
         local_px.x += u_cell_size.x;
     }
 
-    GpuStyle st = styles[cell.style_id];
+    GpuStyle st;
+    if (cell.style_id < uint(u_style_count)) {
+        st = styles[cell.style_id];
+    } else if (u_style_count > 0) {
+        st = styles[0];
+    } else {
+        st = GpuStyle(0u, 0u, 32u, 0u);
+    }
     vec4 fg = unpack_rgba(st.fg_rgba);
     vec4 bg = unpack_rgba(st.bg_rgba);
     bool bg_is_default = (st.flags & 32u) != 0u;
@@ -231,19 +244,20 @@ void main() {
     int ch_i = int(u_cell_size.y);
     uint ul_style = st.flags & 7u;
     if (ul_style != 0u) {
+        vec3 ul_rgb = (st.underline_rgba != 0u) ? unpack_rgba(st.underline_rgba).rgb : fg.rgb;
         int uy = min(int(u_ascent) + int(u_ul_pos), ch_i - 1);
         if (ul_style == 1u) {
-            if (lpy == uy) out_rgb = fg.rgb;
+            if (lpy == uy) out_rgb = ul_rgb;
         } else if (ul_style == 2u) {
             int uy2 = max(uy - 2, 0);
-            if (lpy == uy || lpy == uy2) out_rgb = fg.rgb;
+            if (lpy == uy || lpy == uy2) out_rgb = ul_rgb;
         } else if (ul_style == 3u) {
             int wave = uy + int(round(sin(float(lpx) * 1.1)));
-            if (lpy == wave) out_rgb = fg.rgb;
+            if (lpy == wave) out_rgb = ul_rgb;
         } else if (ul_style == 4u) {
-            if (lpy == uy && (lpx & 1) == 0) out_rgb = fg.rgb;
+            if (lpy == uy && (lpx & 1) == 0) out_rgb = ul_rgb;
         } else {
-            if (lpy == uy && (lpx % 6) < 4) out_rgb = fg.rgb;
+            if (lpy == uy && (lpx % 6) < 4) out_rgb = ul_rgb;
         }
     }
     if ((st.flags & 8u) != 0u) {
@@ -307,9 +321,30 @@ struct EglInit<'a> {
     display: egl::Display,
     context: Option<egl::Context>,
     surface: Option<egl::Surface>,
+    gl: Option<glow::Context>,
+    program: Option<glow::Program>,
+    vao: Option<glow::VertexArray>,
+    buffers: Vec<glow::Buffer>,
+    textures: Vec<glow::Texture>,
 }
 impl Drop for EglInit<'_> {
     fn drop(&mut self) {
+        if let Some(gl) = &self.gl {
+            unsafe {
+                for t in self.textures.drain(..) {
+                    gl.delete_texture(t);
+                }
+                for b in self.buffers.drain(..) {
+                    gl.delete_buffer(b);
+                }
+                if let Some(vao) = self.vao.take() {
+                    gl.delete_vertex_array(vao);
+                }
+                if let Some(prog) = self.program.take() {
+                    gl.delete_program(prog);
+                }
+            }
+        }
         if let Some(surface) = self.surface {
             let _ = self.egl.make_current(self.display,None,None,None);
             let _ = self.egl.destroy_surface(self.display,surface);
@@ -371,6 +406,7 @@ pub struct GlesDirectRenderer {
     u_padding: Option<glow::UniformLocation>,
     u_cell_size: Option<glow::UniformLocation>,
     u_grid_dims: Option<glow::UniformLocation>,
+    u_style_count: Option<glow::UniformLocation>,
     u_ascent: Option<glow::UniformLocation>,
     u_ul_pos: Option<glow::UniformLocation>,
     u_cursor: Option<glow::UniformLocation>,
@@ -437,7 +473,17 @@ impl GlesDirectRenderer {
             .initialize(display)
             .map_err(|e| format!("eglInitialize: {e}"))?;
         let wl_egl;
-        let mut init = EglInit { egl:&egl_inst, display, context:None, surface:None };
+        let mut init = EglInit {
+            egl: &egl_inst,
+            display,
+            context: None,
+            surface: None,
+            gl: None,
+            program: None,
+            vao: None,
+            buffers: Vec::new(),
+            textures: Vec::new(),
+        };
         egl_inst
             .bind_api(egl::OPENGL_ES_API)
             .map_err(|e| format!("eglBindAPI: {e}"))?;
@@ -570,19 +616,33 @@ impl GlesDirectRenderer {
         };
 
         let program = compile_program(&gl, DIRECT_VS, DIRECT_FS)?;
-        let vao = unsafe { gl.create_vertex_array()? };
-        let cell_ssbos = unsafe {
-            [
-                gl.create_buffer()?,
-                gl.create_buffer()?,
-                gl.create_buffer()?,
-            ]
-        };
-        let style_ssbo = unsafe { gl.create_buffer()? };
-        let glyph_meta_ssbo = unsafe { gl.create_buffer()? };
-        let mono_tex = unsafe { create_tex(&gl, false)? };
-        let color_tex = unsafe { create_tex(&gl, true)? };
-        let bg_tex = unsafe { create_tex(&gl, true)? };
+        init.gl = Some(gl);
+        init.program = Some(program);
+        let gl_ref = init.gl.as_ref().unwrap();
+        let vao = unsafe { gl_ref.create_vertex_array()? };
+        init.vao = Some(vao);
+        let c0 = unsafe { gl_ref.create_buffer()? };
+        init.buffers.push(c0);
+        let c1 = unsafe { gl_ref.create_buffer()? };
+        init.buffers.push(c1);
+        let c2 = unsafe { gl_ref.create_buffer()? };
+        init.buffers.push(c2);
+        let cell_ssbos = [c0, c1, c2];
+        let style_ssbo = unsafe { gl_ref.create_buffer()? };
+        init.buffers.push(style_ssbo);
+        let glyph_meta_ssbo = unsafe { gl_ref.create_buffer()? };
+        init.buffers.push(glyph_meta_ssbo);
+        let mono_tex = unsafe { create_tex(gl_ref, false)? };
+        init.textures.push(mono_tex);
+        let color_tex = unsafe { create_tex(gl_ref, true)? };
+        init.textures.push(color_tex);
+        let bg_tex = unsafe { create_tex(gl_ref, true)? };
+        init.textures.push(bg_tex);
+        let gl = init.gl.take().unwrap();
+        init.program = None;
+        init.vao = None;
+        init.buffers.clear();
+        init.textures.clear();
 
         let mut timer_queries = [0u32; 4];
         let gpu_timer_queries = tuning.gpu_timer_queries
@@ -601,6 +661,7 @@ impl GlesDirectRenderer {
             u_padding,
             u_cell_size,
             u_grid_dims,
+            u_style_count,
             u_ascent,
             u_ul_pos,
             u_cursor,
@@ -629,6 +690,7 @@ impl GlesDirectRenderer {
                 gl.get_uniform_location(program, "u_padding"),
                 gl.get_uniform_location(program, "u_cell_size"),
                 gl.get_uniform_location(program, "u_grid_dims"),
+                gl.get_uniform_location(program, "u_style_count"),
                 gl.get_uniform_location(program, "u_ascent"),
                 gl.get_uniform_location(program, "u_ul_pos"),
                 gl.get_uniform_location(program, "u_cursor"),
@@ -682,6 +744,7 @@ impl GlesDirectRenderer {
             u_padding,
             u_cell_size,
             u_grid_dims,
+            u_style_count,
             u_ascent,
             u_ul_pos,
             u_cursor,
@@ -892,11 +955,16 @@ impl GlesDirectRenderer {
             if bg_is_def {
                 flags |= 32;
             }
+            let underline_rgba = if st.underline_color.is_default() || st.flags.contains(StyleFlags::HIDDEN) {
+                0
+            } else {
+                pack_rgba_u32(palette.resolve_color(st.underline_color, fg))
+            };
             self.style_lut.push(GpuStyle {
                 fg_rgba: pack_rgba_u32(fg),
                 bg_rgba: pack_rgba_u32(bg),
                 flags,
-                _pad: 0,
+                underline_rgba,
             });
         }
 
@@ -1387,6 +1455,9 @@ impl GlesDirectRenderer {
             self.gl.uniform_3_i32(
                 self.u_grid_dims.as_ref(), cols as i32, rows as i32, p.atlas.gpu_metas.len() as i32,
             );
+            self.gl.uniform_1_i32(
+                self.u_style_count.as_ref(), self.style_lut.len() as i32,
+            );
             self.gl.uniform_1_f32(self.u_ascent.as_ref(), p.font.metrics.ascent as f32);
             self.gl.uniform_1_f32(self.u_ul_pos.as_ref(), p.font.metrics.underline_pos.max(1) as f32);
             let cshape = match p.snap.cursor.shape {
@@ -1574,23 +1645,29 @@ impl GlesDirectRenderer {
 
 impl Drop for GlesDirectRenderer {
     fn drop(&mut self) {
-        self.destroy_persistent_ring();
-        unsafe {
-            if let Some(del_q) = self.ext.delete_queries {
-                if self.timer_queries.iter().any(|&q| q != 0) {
-                    del_q(4, self.timer_queries.as_ptr());
+        let current = self
+            .egl_inst
+            .make_current(self.display, Some(self.surface), Some(self.surface), Some(self.context))
+            .is_ok();
+        if current {
+            self.destroy_persistent_ring();
+            unsafe {
+                if let Some(del_q) = self.ext.delete_queries {
+                    if self.timer_queries.iter().any(|&q| q != 0) {
+                        del_q(4, self.timer_queries.as_ptr());
+                    }
                 }
+                self.gl.delete_texture(self.mono_tex);
+                self.gl.delete_texture(self.color_tex);
+                self.gl.delete_texture(self.bg_tex);
+                for b in self.cell_ssbos {
+                    self.gl.delete_buffer(b);
+                }
+                self.gl.delete_buffer(self.style_ssbo);
+                self.gl.delete_buffer(self.glyph_meta_ssbo);
+                self.gl.delete_vertex_array(self.vao);
+                self.gl.delete_program(self.program);
             }
-            self.gl.delete_texture(self.mono_tex);
-            self.gl.delete_texture(self.color_tex);
-            self.gl.delete_texture(self.bg_tex);
-            for b in self.cell_ssbos {
-                self.gl.delete_buffer(b);
-            }
-            self.gl.delete_buffer(self.style_ssbo);
-            self.gl.delete_buffer(self.glyph_meta_ssbo);
-            self.gl.delete_vertex_array(self.vao);
-            self.gl.delete_program(self.program);
         }
         let _ = self.egl_inst.make_current(self.display, None, None, None);
         let _ = self.egl_inst.destroy_surface(self.display, self.surface);

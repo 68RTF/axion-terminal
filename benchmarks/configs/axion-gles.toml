@@ -1,0 +1,30 @@
+[window]
+cols = 120
+rows = 36
+scrollback = 10000
+padding_x = 0
+padding_y = 0
+title = "AxionBench"
+app_id = "org.axion.Bench"
+
+[font]
+family = "JetBrains Mono"
+size = 11.0
+dpi = 96.0
+ligatures = false
+async_fallbacks = true
+
+[colors]
+background = "#1e1e2e"
+foreground = "#cdd6f4"
+cursor = "#f5e0dc"
+selection_bg = "#585b70"
+
+[render]
+renderer = "gles"
+scheduling = "adaptive"
+gpu_upload = "adaptive"
+scissor_dirty = true
+gpu_timer_queries = false
+bsu_timeout_ms = 16
+early_pty = true

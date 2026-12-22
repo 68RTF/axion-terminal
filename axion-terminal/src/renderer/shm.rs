@@ -444,6 +444,11 @@ impl ShmRenderer {
                 // Decorations
                 let ul = if hidden { UnderlineStyle::None } else { style.flags.underline_style() };
                 if ul != UnderlineStyle::None {
+                    let ul_col = if style.underline_color.is_default() {
+                        eff_fg
+                    } else {
+                        p.palette.resolve_color(style.underline_color, eff_fg)
+                    };
                     let uy = (y0 + (ascent.max(0) as usize) + ul_pos).min(y0 + px_h - 1);
                     for dx in 0..px_w {
                         let draw = match ul {
@@ -457,18 +462,18 @@ impl ShmRenderer {
                             } else { uy };
                             if !(y0..y0+px_h).contains(&y) { continue; }
                             let di = (y * w + x0 + dx) * 4;
-                            buf[di] = eff_fg[2];
-                            buf[di + 1] = eff_fg[1];
-                            buf[di + 2] = eff_fg[0];
+                            buf[di] = ul_col[2];
+                            buf[di + 1] = ul_col[1];
+                            buf[di + 2] = ul_col[0];
                         }
                     }
                     if ul == UnderlineStyle::Double && uy >= y0 + 2 {
                         let uy2 = uy - 2;
                         for dx in 0..px_w {
                             let di = (uy2 * w + x0 + dx) * 4;
-                            buf[di] = eff_fg[2];
-                            buf[di + 1] = eff_fg[1];
-                            buf[di + 2] = eff_fg[0];
+                            buf[di] = ul_col[2];
+                            buf[di + 1] = ul_col[1];
+                            buf[di + 2] = ul_col[0];
                         }
                     }
                 }

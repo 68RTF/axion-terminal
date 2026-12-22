@@ -130,24 +130,29 @@ pub fn render_reference_rgba(
             }
 
             if !hidden {
+                let ul_col = if style.underline_color.is_default() {
+                    eff_fg
+                } else {
+                    palette.resolve_color(style.underline_color, eff_fg)
+                };
                 let uy = (ascent.max(0) as usize + ul_pos).min(px_h - 1);
                 for dx in 0..px_w {
-                    let mut paint = |line:usize| {
+                    let paint_col = |out: &mut [u8], line: usize, col: &[u8; 4]| {
                         if line < px_h {
                             let di = ((y0 + line) * ww + x0 + dx) * 4;
-                            out[di..di+4].copy_from_slice(&eff_fg);
+                            out[di..di + 4].copy_from_slice(col);
                         }
                     };
                     match style.flags.underline_style() {
-                        UnderlineStyle::Single => paint(uy),
-                        UnderlineStyle::Double => { paint(uy); paint(uy.saturating_sub(2)); }
-                        UnderlineStyle::Curly => paint(uy.saturating_add_signed((dx as f64 * 1.1).sin().round() as isize)),
-                        UnderlineStyle::Dotted if dx % 2 == 0 => paint(uy),
-                        UnderlineStyle::Dashed if dx % 6 < 4 => paint(uy),
+                        UnderlineStyle::Single => paint_col(&mut out, uy, &ul_col),
+                        UnderlineStyle::Double => { paint_col(&mut out, uy, &ul_col); paint_col(&mut out, uy.saturating_sub(2), &ul_col); }
+                        UnderlineStyle::Curly => paint_col(&mut out, uy.saturating_add_signed((dx as f64 * 1.1).sin().round() as isize), &ul_col),
+                        UnderlineStyle::Dotted if dx % 2 == 0 => paint_col(&mut out, uy, &ul_col),
+                        UnderlineStyle::Dashed if dx % 6 < 4 => paint_col(&mut out, uy, &ul_col),
                         _ => (),
                     }
-                    if style.flags.contains(StyleFlags::STRIKETHROUGH) { paint(px_h / 2); }
-                    if style.flags.contains(StyleFlags::OVERLINE) { paint(0); }
+                    if style.flags.contains(StyleFlags::STRIKETHROUGH) { paint_col(&mut out, px_h / 2, &eff_fg); }
+                    if style.flags.contains(StyleFlags::OVERLINE) { paint_col(&mut out, 0, &eff_fg); }
                 }
             }
             if is_cursor && !block_cur {

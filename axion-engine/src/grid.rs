@@ -46,6 +46,8 @@ const PAGE_MASK: usize = PAGE_ROWS - 1;
 const MAX_REFLOW_CELLS: usize = 64_000_000;
 
 const ROW_WRAPPED: u8 = 1 << 0;
+// A wide pair moved to the next row, leaving one non-text column at the edge.
+const ROW_WIDE_PAD: u8 = 1 << 1;
 
 // Cell8 and Cell share word0. Preserve the scalar/grapheme and semantic zone
 // while undoing the temporary narrowing used for a one-column viewport.
@@ -190,11 +192,35 @@ impl RowMeta {
 
     #[inline(always)]
     pub fn set_wrapped(&mut self, wrapped: bool) {
+        self.flags &= !ROW_WIDE_PAD;
         if wrapped {
             self.flags |= ROW_WRAPPED;
         } else {
             self.flags &= !ROW_WRAPPED;
         }
+    }
+
+    #[inline]
+    pub(crate) fn set_wrap_padding(&mut self, padded: bool) {
+        self.set_wrapped(true);
+        if padded {
+            self.flags |= ROW_WIDE_PAD;
+        }
+    }
+
+    // Cold storage can trim arbitrary empty cells. Only the marked column
+    // is layout padding. A later write to that column supersedes the mark.
+    #[inline]
+    fn wrapped_len(self, cols: usize) -> usize {
+        cols - usize::from(self.flags & ROW_WIDE_PAD != 0 && (self.len as usize) < cols)
+    }
+
+    fn reflowed(len: usize, cols: usize, wrapped: bool) -> Self {
+        let mut meta = Self { len: len as u16, ..Self::default() };
+        if wrapped {
+            meta.set_wrap_padding(len < cols);
+        }
+        meta
     }
 }
 
@@ -1820,7 +1846,7 @@ impl Grid {
                 }
 
                 let mut len = if wrapped {
-                    row_tmp.len().min(old_cols)
+                    meta.wrapped_len(old_cols)
                 } else {
                     let mut l = (meta.len as usize).min(row_tmp.len());
                     while l > 0 && row_tmp[l - 1].is_empty() {
@@ -1836,10 +1862,7 @@ impl Grid {
                     }
                 }
 
-                if wrapped && row_tmp.len() < old_cols {
-                    row_tmp.resize(old_cols, Cell::EMPTY);
-                    len = old_cols;
-                } else if len > row_tmp.len() {
+                if len > row_tmp.len() {
                     row_tmp.resize(len, Cell::EMPTY);
                 }
 
@@ -1984,12 +2007,7 @@ impl Grid {
                 ColdPage::new(new_cols.min(96))
             };
             for &(s, e, wrapped) in chunk {
-                let mut m = RowMeta {
-                    len: (e - s) as u16,
-                    flags: 0,
-                    _pad: 0,
-                };
-                m.set_wrapped(wrapped);
+                let m = RowMeta::reflowed(e - s, new_cols, wrapped);
                 page.push_row_12(&flat_cells[s..e], m);
             }
             new_cold.push_back(page);
@@ -2021,12 +2039,7 @@ impl Grid {
             for (c, &cell) in slice[..take].iter().enumerate() {
                 self.write_hot_cell(r, c, cell);
             }
-            let mut m = RowMeta {
-                len: take as u16,
-                flags: 0,
-                _pad: 0,
-            };
-            m.set_wrapped(wrapped);
+            let m = RowMeta::reflowed(take, new_cols, wrapped);
             self.hot_meta[r] = m;
         }
 
@@ -2078,12 +2091,7 @@ impl Grid {
                 };
                 out_pages.push_back(page);
             }
-            let mut m = RowMeta {
-                len: slice.len() as u16,
-                flags: 0,
-                _pad: 0,
-            };
-            m.set_wrapped(wrapped);
+            let m = RowMeta::reflowed(slice.len(), new_cols, wrapped);
             out_pages.back_mut().unwrap().push_row_8(slice, m, None);
             *out_total += 1;
         }
@@ -2114,7 +2122,7 @@ impl Grid {
 
                 let wrapped = meta.is_wrapped();
                 let mut len = if wrapped {
-                    old_cols
+                    meta.wrapped_len(old_cols)
                 } else {
                     let mut l = (meta.len as usize).min(slice.len());
                     while l > 0 && slice[l - 1].is_empty() {

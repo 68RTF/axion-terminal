@@ -1413,6 +1413,8 @@ impl HyperlinkTable {
     }
 
     pub fn try_intern(&mut self, link_id: &str, uri: &str) -> Option<HyperlinkId> {
+        let link_id = &link_id[..floor_utf8_boundary(link_id, u16::MAX as usize)];
+        let uri = &uri[..floor_utf8_boundary(uri, u16::MAX as usize)];
         if uri.is_empty() {
             return Some(0);
         }
@@ -1443,6 +1445,8 @@ impl HyperlinkTable {
     }
 
     pub fn intern_unbounded(&mut self, link_id: &str, uri: &str) -> HyperlinkId {
+        let link_id = &link_id[..floor_utf8_boundary(link_id, u16::MAX as usize)];
+        let uri = &uri[..floor_utf8_boundary(uri, u16::MAX as usize)];
         if let Some(id) = self.try_intern(link_id, uri) {
             return id;
         }

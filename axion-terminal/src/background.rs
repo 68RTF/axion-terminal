@@ -251,11 +251,34 @@ impl AsyncBackground {
     }
 }
 
+const MAX_BG_DIMENSION: u32 = 16_384;
+const MAX_BG_PIXELS: u64 = 64_000_000;
+
 pub fn decode_image_file(path: &Path, max_dim: u32) -> Result<DecodedBackground, String> {
     if !path.is_file() {
         return Err(format!("background image not found: {}", path.display()));
     }
     let t0 = now_ns();
+    let reader = image::ImageReader::open(path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?
+        .with_guessed_format()
+        .map_err(|e| format!("format {}: {e}", path.display()))?;
+    let (hdr_w, hdr_h) = reader
+        .into_dimensions()
+        .map_err(|e| format!("dimensions {}: {e}", path.display()))?;
+    if hdr_w == 0
+        || hdr_h == 0
+        || hdr_w > MAX_BG_DIMENSION
+        || hdr_h > MAX_BG_DIMENSION
+        || (hdr_w as u64).saturating_mul(hdr_h as u64) > MAX_BG_PIXELS
+    {
+        return Err(format!(
+            "background image {} dimensions {}x{} exceed safety limit",
+            path.display(),
+            hdr_w,
+            hdr_h
+        ));
+    }
     let img = image::open(path).map_err(|e| format!("decode {}: {e}", path.display()))?;
     let mut rgba = img.to_rgba8();
     let (mut w, mut h) = rgba.dimensions();
@@ -282,5 +305,61 @@ impl Drop for AsyncBackground {
         if let Some(worker) = self.worker.take() {
             if worker.join().is_err() { eprintln!("axion-terminal: background decoder failed"); }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpu_bg_cache_clears_ready_flag_for_f08_repaint() {
+        let path = std::env::temp_dir().join(format!("axion-bg-ready-{}.png", now_ns()));
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([80, 120, 160, 255]))
+            .save(&path)
+            .unwrap();
+        let mut bg = AsyncBackground::from_config(&BackgroundConfig {
+            path: Some(path.to_string_lossy().into_owned()),
+            sync_load: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(bg.is_ready());
+        let pal = Palette::default();
+        assert!(bg.get_or_build_cpu_bgra(16, 16, &pal).is_some());
+        assert!(!bg.is_ready(), "cached CPU background must not stay ready");
+    }
+
+    #[test]
+    fn decode_rejects_oversized_dimensions_before_full_decode() {
+        // Minimal valid PNG header claiming 20000x20000 RGBA (no real pixel allocation)
+        let mut data = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        let mut ihdr_payload = Vec::with_capacity(13);
+        ihdr_payload.extend_from_slice(&20_000u32.to_be_bytes());
+        ihdr_payload.extend_from_slice(&20_000u32.to_be_bytes());
+        ihdr_payload.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let push_chunk = |out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]| {
+            out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            let mut crc: u32 = !0;
+            for &b in tag.iter().chain(payload.iter()) {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = if (crc & 1) != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+                }
+            }
+            out.extend_from_slice(tag);
+            out.extend_from_slice(payload);
+            out.extend_from_slice(&(!crc).to_be_bytes());
+        };
+        push_chunk(&mut data, b"IHDR", &ihdr_payload);
+        push_chunk(&mut data, b"IDAT", &[]);
+        push_chunk(&mut data, b"IEND", &[]);
+        let path = std::env::temp_dir().join(format!("axion-bg-bomb-{}.png", now_ns()));
+        std::fs::write(&path, &data).unwrap();
+        let res = decode_image_file(&path, 0);
+        let _ = std::fs::remove_file(&path);
+        let err = res.unwrap_err();
+        assert!(err.contains("exceed safety limit"), "unexpected error: {err}");
     }
 }

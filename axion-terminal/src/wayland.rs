@@ -39,9 +39,12 @@ pub struct PresentationEvent {
     pub flags: u32,
 }
 
+pub const MAX_PRESENTATION_SAMPLES: usize = 16_384;
+
 #[derive(Clone, Debug)]
 pub struct KeyEvent {
     pub sym: xkb::Keysym,
+    pub fallback_sym: xkb::Keysym,
     pub utf8: String,
     pub mods: Modifiers,
     pub pressed: bool,
@@ -104,7 +107,8 @@ pub struct WaylandState {
     pub repeat_delay_ms: u64,
     pub last_serial: u32,
 
-    pub presentations: Vec<PresentationEvent>,
+    pub presentations: VecDeque<PresentationEvent>,
+    pub trace_presentations: bool,
     pub invalid_presentations: u64,
     pub trace_discards: bool,
     pub discarded_commits: Vec<u64>,
@@ -169,7 +173,8 @@ impl WaylandState {
             repeat_rate: 25,
             repeat_delay_ms: 400,
             last_serial: 0,
-            presentations: Vec::with_capacity(256),
+            presentations: VecDeque::with_capacity(256),
+            trace_presentations: true,
             invalid_presentations: 0,
             trace_discards: false,
             discarded_commits: Vec::new(),
@@ -379,6 +384,13 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandState {
             if caps.contains(wl_seat::Capability::Pointer) && state.pointer.is_none() {
                 state.pointer = Some(seat.get_pointer(qh, ()));
             }
+            if !caps.contains(wl_seat::Capability::Pointer) {
+                if let Some(pointer) = state.pointer.take() {
+                    if pointer.version() >= 3 {
+                        pointer.release();
+                    }
+                }
+            }
         }
     }
 }
@@ -456,9 +468,15 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandState {
                     let Some(code) = key.checked_add(8) else { return };
                     let kc = xkb::Keycode::new(code);
                     let sym = st.key_get_one_sym(kc);
+                    let fallback_sym = state
+                        .xkb_keymap
+                        .as_ref()
+                        .and_then(|km| km.key_get_syms_by_level(kc, 0, 0).first().copied())
+                        .unwrap_or(sym);
                     let utf8 = if pressed { st.key_get_utf8(kc) } else { String::new() };
                     state.key_events.push(KeyEvent {
                         sym,
+                        fallback_sym,
                         utf8,
                         mods: state.modifiers,
                         pressed,
@@ -749,13 +767,18 @@ impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, u64> for Wayland
                 if refresh > 0 {
                     state.last_refresh_ns = refresh;
                 }
-                state.presentations.push(PresentationEvent {
-                    commit_ns: *commit_ns,
-                    presented_ns: pres_ns,
-                    latency_us: lat_ns / 1000,
-                    refresh_ns: refresh,
-                    flags: u32::from(flags),
-                });
+                if state.trace_presentations {
+                    if state.presentations.len() >= MAX_PRESENTATION_SAMPLES {
+                        state.presentations.pop_front();
+                    }
+                    state.presentations.push_back(PresentationEvent {
+                        commit_ns: *commit_ns,
+                        presented_ns: pres_ns,
+                        latency_us: lat_ns / 1000,
+                        refresh_ns: refresh,
+                        flags: u32::from(flags),
+                    });
+                }
             }
             wp_presentation_feedback::Event::Discarded => {
                 state.discarded_presentations += 1;
@@ -843,6 +866,11 @@ impl WaylandWindow {
     pub fn apply_viewport(&self) {
         if let Some(vp) = &self.state.viewport {
             vp.set_destination(self.state.logical_w as i32, self.state.logical_h as i32);
+        } else if let Some(surf) = &self.state.surface {
+            if surf.version() >= 3 {
+                let int_scale = self.state.scale_factor().round().clamp(1.0, 4.0) as i32;
+                surf.set_buffer_scale(int_scale);
+            }
         }
     }
 
@@ -1060,7 +1088,7 @@ mod tests {
     fn leaving_cancels_even_queued_repeat() {
         let mut state = WaylandState::new(1, 1);
         state.key_events.push(KeyEvent {
-            sym: xkb::Keysym::new(97), utf8: "a".into(), mods: Modifiers::default(),
+            sym: xkb::Keysym::new(97), fallback_sym: xkb::Keysym::new(97), utf8: "a".into(), mods: Modifiers::default(),
             pressed: true, repeatable: true, keycode: 30, recv_ns: 0,
         });
         state.keyboard_leave();

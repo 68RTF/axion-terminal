@@ -4,9 +4,12 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc,
 };
+
+const MAX_WRITER_QUEUE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_WRITER_QUEUE_SLOTS: usize = 64;
 
 pub struct PtyChild {
     pub master: OwnedFd,
@@ -19,6 +22,7 @@ pub struct PtyChild {
 struct Writer {
     tx: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
     stop: Arc<AtomicBool>,
+    queued_bytes: Arc<AtomicUsize>,
     handle: Option<std::thread::JoinHandle<io::Result<()>>>,
 }
 
@@ -141,22 +145,25 @@ impl PtyChild {
     }
 
     pub fn read_nonblock(&self, buf: &mut [u8]) -> io::Result<Option<usize>> {
-        let n = unsafe {
-            libc::read(
-                self.master.as_raw_fd(),
-                buf.as_mut_ptr() as *mut libc::c_void,
-                buf.len(),
-            )
-        };
-        if n < 0 {
-            let err = io::Error::last_os_error();
-            match err.raw_os_error() {
-                Some(libc::EAGAIN) => Ok(None),
-                Some(libc::EIO) => Ok(Some(0)),
-                _ => Err(err),
+        loop {
+            let n = unsafe {
+                libc::read(
+                    self.master.as_raw_fd(),
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    buf.len(),
+                )
+            };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                match err.raw_os_error() {
+                    Some(libc::EINTR) => continue,
+                    Some(libc::EAGAIN) => return Ok(None),
+                    Some(libc::EIO) => return Ok(Some(0)),
+                    _ => return Err(err),
+                }
+            } else {
+                return Ok(Some(n as usize));
             }
-        } else {
-            Ok(Some(n as usize))
         }
     }
 
@@ -164,7 +171,7 @@ impl PtyChild {
         if data.is_empty() {
             return Ok(());
         }
-        if data.len() > 16 * 1024 * 1024 {
+        if data.len() > MAX_WRITER_QUEUE_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "PTY request too large",
@@ -172,15 +179,24 @@ impl PtyChild {
         }
         let mut writer = self.writer.lock();
         if let Some(w) = writer.as_ref() {
+            let len = data.len();
+            w.queued_bytes
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    cur.checked_add(len).filter(|&n| n <= MAX_WRITER_QUEUE_BYTES)
+                })
+                .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
             return w
                 .tx
                 .as_ref()
                 .unwrap()
                 .try_send(data.to_vec())
-                .map_err(|e| match e {
-                    std::sync::mpsc::TrySendError::Full(_) => io::ErrorKind::WouldBlock.into(),
-                    std::sync::mpsc::TrySendError::Disconnected(_) => {
-                        io::ErrorKind::BrokenPipe.into()
+                .map_err(|e| {
+                    w.queued_bytes.fetch_sub(len, Ordering::AcqRel);
+                    match e {
+                        std::sync::mpsc::TrySendError::Full(_) => io::ErrorKind::WouldBlock.into(),
+                        std::sync::mpsc::TrySendError::Disconnected(_) => {
+                            io::ErrorKind::BrokenPipe.into()
+                        }
                     }
                 });
         }
@@ -189,19 +205,29 @@ impl PtyChild {
             return Ok(());
         }
         let fd = self.master.try_clone()?;
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(MAX_WRITER_QUEUE_SLOTS);
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         let mut current = data[n..].to_vec();
+        let queued_bytes = Arc::new(AtomicUsize::new(current.len()));
+        let queued_worker = queued_bytes.clone();
         let handle = std::thread::Builder::new()
             .name("axion-pty-writer".into())
             .spawn(move || loop {
+                let cur_len = current.len();
                 let mut pending = current.as_slice();
                 while !pending.is_empty() {
                     if stopped.load(Ordering::Acquire) {
+                        queued_worker.fetch_sub(cur_len, Ordering::AcqRel);
                         return Err(io::ErrorKind::BrokenPipe.into());
                     }
-                    let n = write_some(fd.as_raw_fd(), pending)?;
+                    let n = match write_some(fd.as_raw_fd(), pending) {
+                        Ok(n) => n,
+                        Err(e) => {
+                            queued_worker.fetch_sub(cur_len, Ordering::AcqRel);
+                            return Err(e);
+                        }
+                    };
                     pending = &pending[n..];
                     if n == 0 {
                         let mut p = libc::pollfd {
@@ -212,11 +238,13 @@ impl PtyChild {
                         if unsafe { libc::poll(&mut p, 1, 25) } < 0 {
                             let e = io::Error::last_os_error();
                             if e.kind() != io::ErrorKind::Interrupted {
+                                queued_worker.fetch_sub(cur_len, Ordering::AcqRel);
                                 return Err(e);
                             }
                         }
                     }
                 }
+                queued_worker.fetch_sub(cur_len, Ordering::AcqRel);
                 match rx.recv() {
                     Ok(next) => current = next,
                     Err(_) => return Ok(()),
@@ -225,6 +253,7 @@ impl PtyChild {
         *writer = Some(Writer {
             tx: Some(tx),
             stop,
+            queued_bytes,
             handle: Some(handle),
         });
         Ok(())
