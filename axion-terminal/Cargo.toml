@@ -1,0 +1,39 @@
+[package]
+name = "axion-terminal"
+version = "0.2.0"
+edition = "2021"
+description = "Native Linux Wayland terminal emulator powered by Axion Engine P0.3 (GLES Direct + wl_shm)"
+
+[features]
+default = []
+alloc-track = []
+
+[dependencies]
+axion-engine = { path = "../axion-engine" }
+bytemuck = { version = "1.25", features = ["derive"] }
+glow = "0.16"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+khronos-egl = { version = "6.0", features = ["static"] }
+libc = "0.2"
+memmap2 = "=0.9.10"
+parking_lot = "0.12"
+png = "0.17"
+rustc-hash = "2.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+wayland-backend = { version = "0.3.15", features = ["client_system"] }
+wayland-client = "0.31"
+wayland-egl = "0.32"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+xkbcommon = "0.7"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+[profile.release-prof]
+inherits = "release"
+debug = 2
+strip = "none"
