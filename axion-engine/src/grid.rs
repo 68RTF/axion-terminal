@@ -211,7 +211,7 @@ impl RowMeta {
     // Cold storage can trim arbitrary empty cells. Only the marked column
     // is layout padding. A later write to that column supersedes the mark.
     #[inline]
-    fn wrapped_len(self, cols: usize) -> usize {
+    pub fn wrapped_len(self, cols: usize) -> usize {
         cols - usize::from(self.flags & ROW_WIDE_PAD != 0 && (self.len as usize) < cols)
     }
 
@@ -725,6 +725,8 @@ pub struct Grid {
     cold_first_off: usize,
     /// Number of valid rows currently stored in `cold`.
     cold_rows: usize,
+    /// Absolute index of history_row(0) within the current screen epoch.
+    first_row: usize,
     /// Recycled cold pages (keeps capacity for zero steady-state allocs across resize/clear).
     spare_cold: Vec<ColdPage>,
 }
@@ -748,6 +750,7 @@ impl Grid {
             cold: VecDeque::new(),
             cold_first_off: 0,
             cold_rows: 0,
+            first_row: 0,
             spare_cold: Vec::new(),
         }
     }
@@ -770,6 +773,11 @@ impl Grid {
     #[inline(always)]
     pub fn scrollback_len(&self) -> usize {
         self.cold_rows
+    }
+
+    #[inline(always)]
+    pub fn first_row(&self) -> usize {
+        self.first_row
     }
 
     #[inline(always)]
@@ -1342,6 +1350,7 @@ impl Grid {
         let rows = self.rows;
 
         if self.scrollback_limit == 0 {
+            self.first_row += count;
             for _ in 0..count {
                 let p = self.hot_head;
                 self.clear_hot_row_lazy(p, fill);
@@ -1369,6 +1378,7 @@ impl Grid {
             let cold_limit = self.ring_limit.saturating_sub(self.rows);
             if cold_limit > 0 {
                 if self.cold_rows >= cold_limit {
+                    self.first_row += 1;
                     self.cold_first_off += 1;
                     self.cold_rows -= 1;
                     if self.ring_limit > target_limit {
@@ -1566,6 +1576,7 @@ impl Grid {
 
     /// Erase scrollback history while preserving the visible viewport.
     pub fn clear_scrollback(&mut self) {
+        self.first_row += self.cold_rows;
         let budget = PAGE_ROWS * self.cols.clamp(32, 128);
         while let Some(mut p) = self.cold.pop_front() {
             if self.spare_cold.len() < 2 {

@@ -292,6 +292,18 @@ impl TerminalBridge {
     pub fn try_pull_snapshot(
         &self, snap: &mut RenderSnapshot, viewport_offset: usize, timeout_ms: u64,
     ) -> Option<(u64,u64,u64,u64,TerminalModes)> {
+        self.pull_inner(snap, viewport_offset, timeout_ms, false)
+    }
+
+    pub(crate) fn pull_interactive(
+        &self, snap: &mut RenderSnapshot, offset: usize, timeout_ms: u64,
+    ) -> bool {
+        self.pull_inner(snap, offset, timeout_ms, true).is_some()
+    }
+
+    fn pull_inner(
+        &self, snap: &mut RenderSnapshot, mut viewport_offset: usize, timeout_ms: u64, anchor: bool,
+    ) -> Option<(u64,u64,u64,u64,TerminalModes)> {
         self.notifier.drain();
         let l0 = now_ns();
         let mut t = self.term.lock();
@@ -299,6 +311,14 @@ impl TerminalBridge {
         if timeout_ms != 0 && t.state.modes.contains(TerminalModes::SYNC_OUTPUT)
             && l1.saturating_sub(self.sync_started_ns.load(Ordering::Relaxed)) / 1_000_000 < timeout_ms {
             return None;
+        }
+        // Preserve the same top line while reading history, even at ring capacity.
+        if anchor && viewport_offset != 0 {
+            let grid = t.state.active_grid();
+            viewport_offset = if snap.screen_epoch == t.state.screen_epoch {
+                let top = snap.live_top().saturating_sub(viewport_offset);
+                (grid.first_row() + grid.scrollback_len()).saturating_sub(top)
+            } else { 0 };
         }
         t.snapshot_into(snap, viewport_offset);
         let s1 = now_ns();

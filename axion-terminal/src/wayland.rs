@@ -58,6 +58,13 @@ pub enum PointerEvent {
     Motion { x: f64, y: f64 },
     Button { button: u32, pressed: bool, serial: u32, time_ms: u32 },
     AxisVertical { value: f64 },
+    Cancel,
+}
+
+#[derive(Clone, Debug)]
+pub enum InputEvent {
+    Key(KeyEvent),
+    Pointer(PointerEvent, Modifiers),
 }
 
 pub struct WaylandState {
@@ -113,8 +120,7 @@ pub struct WaylandState {
     pub trace_discards: bool,
     pub discarded_commits: Vec<u64>,
     pub discarded_presentations: u64,
-    pub key_events: Vec<KeyEvent>,
-    pub pointer_events: Vec<PointerEvent>,
+    pub input_events: VecDeque<InputEvent>,
 
     // Clipboard & Primary Selection state
     pub clipboard_offer: Option<wl_data_offer::WlDataOffer>,
@@ -179,8 +185,7 @@ impl WaylandState {
             trace_discards: false,
             discarded_commits: Vec::new(),
             discarded_presentations: 0,
-            key_events: Vec::new(),
-            pointer_events: Vec::new(),
+            input_events: VecDeque::new(),
             clipboard_offer: None,
             transfers: Transfers::default(),
             clipboard_source: None,
@@ -196,12 +201,21 @@ impl WaylandState {
     fn cancel_repeat(&mut self) {
         self.repeat_cancelled = true;
         // A leave followed by enter can arrive in the same dispatch batch.
-        for ev in &mut self.key_events {
-            ev.repeatable = false;
+        for event in &mut self.input_events {
+            if let InputEvent::Key(ev) = event { ev.repeatable = false; }
         }
     }
 
+    fn queue_pointer(&mut self, event: PointerEvent) {
+        self.input_events.push_back(InputEvent::Pointer(event, self.modifiers));
+    }
+
+    pub fn pending_release(&self, code: u32) -> bool {
+        self.input_events.iter().any(|e| matches!(e, InputEvent::Key(k) if !k.pressed && k.keycode == code))
+    }
+
     fn keyboard_leave(&mut self) {
+        self.queue_pointer(PointerEvent::Cancel);
         self.cancel_repeat();
         self.focused = false;
         self.focus_changed = Some(false);
@@ -281,6 +295,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
                 state.seat_global = None;
                 state.remove_keyboard();
                 if let Some(pointer) = state.pointer.take() {
+                    state.queue_pointer(PointerEvent::Cancel);
                     if pointer.version() >= 3 { pointer.release(); }
                 }
                 if let Some(seat) = state.seat.take() {
@@ -386,6 +401,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandState {
             }
             if !caps.contains(wl_seat::Capability::Pointer) {
                 if let Some(pointer) = state.pointer.take() {
+                    state.queue_pointer(PointerEvent::Cancel);
                     if pointer.version() >= 3 {
                         pointer.release();
                     }
@@ -474,7 +490,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandState {
                         .and_then(|km| km.key_get_syms_by_level(kc, 0, 0).first().copied())
                         .unwrap_or(sym);
                     let utf8 = if pressed { st.key_get_utf8(kc) } else { String::new() };
-                    state.key_events.push(KeyEvent {
+                    state.input_events.push_back(InputEvent::Key(KeyEvent {
                         sym,
                         fallback_sym,
                         utf8,
@@ -484,7 +500,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandState {
                             && state.xkb_keymap.as_ref().is_some_and(|km| km.key_repeats(kc)),
                         keycode: key,
                         recv_ns,
-                    });
+                    }));
                 }
             }
             _ => {}
@@ -495,14 +511,15 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandState {
 impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
     fn event(state: &mut Self, _: &wl_pointer::WlPointer, event: wl_pointer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         match event {
+            wl_pointer::Event::Leave { .. } => state.queue_pointer(PointerEvent::Cancel),
             wl_pointer::Event::Enter { surface_x, surface_y, .. }
             | wl_pointer::Event::Motion { surface_x, surface_y, .. } => {
-                state.pointer_events.push(PointerEvent::Motion { x: surface_x, y: surface_y });
+                state.queue_pointer(PointerEvent::Motion { x: surface_x, y: surface_y });
             }
             wl_pointer::Event::Button { serial, time, button, state: bs } => {
                 state.last_serial = serial;
                 let pressed = bs == WEnum::Value(wl_pointer::ButtonState::Pressed);
-                state.pointer_events.push(PointerEvent::Button {
+                state.queue_pointer(PointerEvent::Button {
                     button,
                     pressed,
                     serial,
@@ -510,7 +527,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
                 });
             }
             wl_pointer::Event::Axis { axis: WEnum::Value(wl_pointer::Axis::VerticalScroll), value, .. } => {
-                state.pointer_events.push(PointerEvent::AxisVertical { value });
+                state.queue_pointer(PointerEvent::AxisVertical { value });
             }
             _ => {}
         }
@@ -533,7 +550,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandState {
 }
 
 const TEXT_MIMES: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
-const MAX_TRANSFER_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_TRANSFER_BYTES: usize = 8 * 1024 * 1024;
 const MAX_TRANSFERS: usize = 4;
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -892,28 +909,30 @@ impl WaylandWindow {
         }
     }
 
-    pub fn set_clipboard(&mut self, text: String) {
+    pub fn set_clipboard(&mut self, text: Arc<String>) -> bool {
         if let (Some(ddm), Some(dd)) = (&self.state.data_dev_mgr, &self.state.data_device) {
             if text.len() > MAX_TRANSFER_BYTES {
                 eprintln!("clipboard selection exceeds size limit");
-                return;
+                return false;
             }
-            let src = ddm.create_data_source(&self.qh, Arc::new(text));
+            let src = ddm.create_data_source(&self.qh, text);
             for mime in TEXT_MIMES {
                 src.offer(mime.into());
             }
             dd.set_selection(Some(&src), self.state.last_serial);
             self.state.clipboard_source = Some(src);
+            return true;
         }
+        false
     }
 
-    pub fn set_primary_selection(&mut self, text: String) {
+    pub fn set_primary_selection(&mut self, text: Arc<String>) {
         if let (Some(pm), Some(pd)) = (&self.state.primary_mgr, &self.state.primary_dev) {
             if text.len() > MAX_TRANSFER_BYTES {
                 eprintln!("primary selection exceeds size limit");
                 return;
             }
-            let src = pm.create_source(&self.qh, Arc::new(text));
+            let src = pm.create_source(&self.qh, text);
             for mime in TEXT_MIMES {
                 src.offer(mime.into());
             }
@@ -1087,13 +1106,13 @@ mod tests {
     #[test]
     fn leaving_cancels_even_queued_repeat() {
         let mut state = WaylandState::new(1, 1);
-        state.key_events.push(KeyEvent {
+        state.input_events.push_back(InputEvent::Key(KeyEvent {
             sym: xkb::Keysym::new(97), fallback_sym: xkb::Keysym::new(97), utf8: "a".into(), mods: Modifiers::default(),
             pressed: true, repeatable: true, keycode: 30, recv_ns: 0,
-        });
+        }));
         state.keyboard_leave();
         assert!(state.repeat_cancelled && !state.focused);
-        assert!(!state.key_events[0].repeatable);
+        assert!(matches!(&state.input_events[0], InputEvent::Key(k) if !k.repeatable));
     }
 
     #[test]

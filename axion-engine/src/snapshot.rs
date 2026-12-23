@@ -10,6 +10,7 @@ use crate::cell::{
     Cell, GraphemeSnapshot, Hyperlink, HyperlinkSnapshot, Style, StyleSnapshot,
 };
 use crate::damage::DamageReport;
+use crate::grid::RowMeta;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum CursorShape {
@@ -33,6 +34,9 @@ pub struct RenderSnapshot {
     pub rows: usize,
     pub viewport_offset: usize,
     pub total_scrollback: usize,
+    pub first_row: usize,
+    pub screen_epoch: u64,
+    pub row_meta: Vec<RowMeta>,
     pub cursor: CursorSnapshot,
     pub reverse_video: bool,
     pub cells: Vec<Cell>,
@@ -49,6 +53,9 @@ impl Default for RenderSnapshot {
             rows: 0,
             viewport_offset: 0,
             total_scrollback: 0,
+            first_row: 0,
+            screen_epoch: 0,
+            row_meta: Vec::new(),
             cursor: CursorSnapshot::default(),
             reverse_video: false,
             cells: Vec::new(),
@@ -66,6 +73,15 @@ impl Default for RenderSnapshot {
 }
 
 impl RenderSnapshot {
+    /// Absolute row corresponding to the top of the live (unscrolled) screen.
+    pub fn live_top(&self) -> usize {
+        self.first_row + self.total_scrollback
+    }
+
+    pub fn viewport_top(&self) -> usize {
+        self.live_top() - self.viewport_offset
+    }
+
     #[inline(always)]
     pub fn cell(&self, row: usize, col: usize) -> Cell {
         self.cells[row * self.cols + col]

@@ -23,6 +23,8 @@ impl Modifiers {
 pub enum TerminalAction {
     SendBytes(Vec<u8>),
     CopyClipboard,
+    SelectAll,
+    ClearSelection,
     PasteClipboard,
     ScrollPageUp,
     ScrollPageDown,
@@ -77,8 +79,9 @@ pub fn encode_key_with_fallback(
     };
 
     // Terminal-local shortcuts (Ctrl+Shift+C/V, Shift+PgUp/PgDn, Ctrl+=/Ctrl+-/Ctrl+0)
-    if mods.ctrl && mods.shift {
+    if mods.ctrl && mods.shift && !mods.alt && !mods.logo {
         match ctrl_sym {
+            keysyms::KEY_A | keysyms::KEY_a => return TerminalAction::SelectAll,
             keysyms::KEY_C | keysyms::KEY_c => return TerminalAction::CopyClipboard,
             keysyms::KEY_V | keysyms::KEY_v => return TerminalAction::PasteClipboard,
             _ => {}
@@ -173,6 +176,35 @@ pub fn encode_key_with_fallback(
     TerminalAction::None
 }
 
+/// Keep Ctrl+C as ETX without a selection and leave Ctrl+V to full-screen apps.
+pub fn local_key(
+    sym: xkb::Keysym, fallback: xkb::Keysym, utf8: &str, mods: Modifiers,
+    modes: TerminalModes, windows_clipboard: bool, selected: bool,
+) -> TerminalAction {
+    if !mods.alt && !mods.logo {
+        if !mods.shift && !mods.ctrl && sym.raw() == keysyms::KEY_Escape && selected {
+            return TerminalAction::ClearSelection;
+        }
+        if windows_clipboard {
+            let key = if is_ascii_ctrl_sym(sym.raw()) { sym.raw() } else { fallback.raw() };
+            if mods.ctrl && !mods.shift {
+                match key {
+                    keysyms::KEY_c | keysyms::KEY_C if selected => return TerminalAction::CopyClipboard,
+                    keysyms::KEY_v | keysyms::KEY_V if !modes.contains(TerminalModes::ALT_SCREEN) => {
+                        return TerminalAction::PasteClipboard;
+                    }
+                    _ => {}
+                }
+            }
+            if sym.raw() == keysyms::KEY_Insert {
+                if mods.ctrl && !mods.shift { return TerminalAction::CopyClipboard; }
+                if mods.shift && !mods.ctrl { return TerminalAction::PasteClipboard; }
+            }
+        }
+    }
+    encode_key_with_fallback(sym, fallback, utf8, mods, modes)
+}
+
 fn arrow_seq(letter: u8, m: u8, app_cursor: bool) -> Vec<u8> {
     if m > 1 {
         format!("\x1b[1;{m}{}", letter as char).into_bytes()
@@ -201,11 +233,12 @@ fn tilde_seq(code: u8, m: u8) -> Vec<u8> {
 
 /// Wrap pasted UTF-8 text in bracketed paste markers when `?2004` is active.
 pub fn encode_paste(text: &str, modes: TerminalModes) -> Vec<u8> {
+    let text = text.replace("\r\n", "\n");
     if modes.contains(TerminalModes::BRACKETED_PASTE) {
         let mut out = Vec::with_capacity(text.len() + 12);
         out.extend_from_slice(b"\x1b[200~");
-        // Strip embedded ESU paste terminator to prevent escape injection
-        let safe = text.replace("\x1b[201~", "");
+        // A single replacement can reassemble a terminator from two fragments.
+        let safe = text.replace("\x1b[201~", "").replace('\x1b', "");
         out.extend_from_slice(safe.as_bytes());
         out.extend_from_slice(b"\x1b[201~");
         out

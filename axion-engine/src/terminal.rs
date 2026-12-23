@@ -127,6 +127,8 @@ pub struct TerminalState {
     grapheme_scratch: String,
     /// Last `viewport_offset` passed to `snapshot_into` so scroll-position transitions always mark full_dirty.
     last_snapshot_vp_off: usize,
+    /// Invalidates external row anchors across screen switches, resets and reflow.
+    pub screen_epoch: u64,
 
     tab_stops: Vec<bool>,
     pub title: String,
@@ -174,6 +176,7 @@ impl TerminalState {
             last_was_ri_odd: false,
             grapheme_scratch: String::with_capacity(64),
             last_snapshot_vp_off: 0,
+            screen_epoch: 0,
             tab_stops,
             title: String::new(),
             response_buf: Vec::with_capacity(256),
@@ -434,6 +437,7 @@ impl TerminalState {
             self.save_cursor();
         }
         if !self.is_alt() {
+            self.screen_epoch += 1;
             self.saved_primary_after_edge = save_cur && self.wrap_next;
             self.modes.insert(TerminalModes::ALT_SCREEN);
             self.scroll_top = 0;
@@ -452,6 +456,7 @@ impl TerminalState {
 
     fn leave_alt_screen(&mut self, restore_cur: bool) {
         if self.is_alt() {
+            self.screen_epoch += 1;
             self.modes.remove(TerminalModes::ALT_SCREEN);
             self.scroll_top = 0;
             self.scroll_bottom = self.rows() - 1;
@@ -555,6 +560,7 @@ impl TerminalState {
             return;
         }
 
+        self.screen_epoch += 1;
         if self.is_alt() {
             // The hidden primary screen has the same insertion-point
             // semantics as the active one, including delayed autowrap.
@@ -767,6 +773,7 @@ impl TerminalState {
     }
 
     fn full_reset(&mut self) {
+        self.screen_epoch += 1;
         let cols = self.cols();
         let rows = self.rows();
         self.modes = TerminalModes::default();
@@ -852,6 +859,9 @@ impl TerminalState {
         snap.rows = rows;
         snap.viewport_offset = vp_off;
         snap.total_scrollback = sb_len;
+        snap.first_row = self.active_grid().first_row();
+        snap.screen_epoch = self.screen_epoch;
+        snap.row_meta.clear();
         snap.cursor = CursorSnapshot {
             col: self.cursor_col,
             row: self.cursor_row,
@@ -865,12 +875,14 @@ impl TerminalState {
             let grid = self.active_grid();
             for r in 0..rows {
                 let dst = r * cols;
+                snap.row_meta.push(grid.visible_meta(r));
                 grid.copy_visible_row(r, &mut snap.cells[dst..dst + cols]);
             }
         } else {
             let start_hist = sb_len - vp_off;
             for r in 0..rows {
                 let dst = r * cols;
+                snap.row_meta.push(self.primary.history_meta(start_hist + r));
                 self.primary
                     .copy_history_row(start_hist + r, &mut snap.cells[dst..dst + cols]);
             }
@@ -1508,6 +1520,7 @@ impl Perform for TerminalState {
                     }
                     3 => {
                         if !self.is_alt() {
+                            self.screen_epoch += 1;
                             self.primary.clear_scrollback();
                             // Reclaim large side-tables after explicit scrollback clear without costing
                             // anything on normal small tables.

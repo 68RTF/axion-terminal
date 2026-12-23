@@ -14,17 +14,17 @@ use crate::background::AsyncBackground;
 use crate::color::Palette;
 use crate::config::{AppConfig, BackgroundConfig, SchedulingPolicy};
 use crate::font::FontEngine;
-use crate::input::{encode_focus, encode_key_with_fallback, encode_mouse_sgr, encode_paste, TerminalAction};
+use crate::input::{encode_focus, local_key, encode_mouse_sgr, encode_paste, TerminalAction};
 use crate::pty::PtyChild;
 use crate::reference::render_reference_rgba;
 use crate::renderer::{RenderFrameParams, Renderer};
-use crate::selection::{GridPoint, Selection};
+use crate::selection::{GridPoint, Selection, SelectionState};
 use crate::sync::{snapshot_needs_render, TerminalBridge, TimerFd};
 use crate::telemetry::{
     alloc_stats_snapshot, compare_rgba, now_ns, percentile_u64, read_nvidia_state, read_pkg_temp_mc,
     read_proc_mem, read_rusage, save_rgba_png, InputLatencySample,
 };
-use crate::wayland::{KeyEvent, PointerEvent, WaylandWindow};
+use crate::wayland::{InputEvent, KeyEvent, PointerEvent, WaylandWindow};
 
 #[derive(Clone, Debug)]
 pub struct RunOptions {
@@ -408,11 +408,10 @@ fn run_pty_or_interactive(opts: RunOptions) -> Result<(), String> {
     let mut prev_cursor: Option<CursorSnapshot>;
     let mut prev_reverse: Option<bool>;
     let mut viewport_offset: usize = 0;
-    let mut selection: Option<Selection> = None;
+    let mut selection = SelectionState::default();
     let mut mouse_button = None;
     let mut pointer_xy = (0.0f64, 0.0f64);
-    let mut last_click_ms: u32 = 0;
-    let mut click_streak: u8 = 0;
+    let mut pointer_cell = GridPoint { col: 0, row: 0 };
     let mut force_full: bool;
 
     let mut scheduler = FrameScheduler::new(opts.config.render.scheduling);
@@ -452,7 +451,7 @@ fn run_pty_or_interactive(opts: RunOptions) -> Result<(), String> {
             atlas: &mut atlas,
             palette: &palette,
             bg: bg.as_mut(),
-            selection,
+            selection: selection.visible(&snap),
             pad_x: opts.config.window.padding_x,
             pad_y: opts.config.window.padding_y,
             force_full: true,
@@ -492,7 +491,16 @@ fn run_pty_or_interactive(opts: RunOptions) -> Result<(), String> {
         while let Some(txt) = win.take_paste() {
             if !txt.is_empty() {
                 let bytes = encode_paste(&txt, bridge.modes());
-                pty_child.write_all_nonblock(&bytes).map_err(|e|format!("paste: {e}"))?;
+                match pty_child.write_all_nonblock(&bytes) {
+                    Ok(()) => {
+                        force_full |= selection.clear() || viewport_offset != 0;
+                        viewport_offset = 0;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        eprintln!("paste skipped: PTY input queue full");
+                    }
+                    Err(e) => return Err(format!("paste: {e}")),
+                }
             }
         }
         if pty_eof.load(Ordering::Acquire) { reader.finish()?; }
@@ -541,14 +549,14 @@ fn run_pty_or_interactive(opts: RunOptions) -> Result<(), String> {
                     phys_w.min(u16::MAX as u32) as u16,
                     phys_h.min(u16::MAX as u32) as u16,
                 );
-                selection = None;
+                selection.clear();
                 viewport_offset = 0;
             }
             force_full = true;
         }
 
         if std::mem::take(&mut win.state.repeat_cancelled) || !win.state.focused || win.state.repeat_rate == 0
-            || held_key.as_ref().is_some_and(|hk| win.state.key_events.iter().any(|e| !e.pressed && e.keycode == hk.keycode)) {
+            || held_key.as_ref().is_some_and(|hk| win.state.pending_release(hk.keycode)) {
             if held_key.take().is_some() { repeat_timer.disarm(); }
         }
         // Focus events (?1004)
@@ -559,167 +567,121 @@ fn run_pty_or_interactive(opts: RunOptions) -> Result<(), String> {
             }
         }
 
-        // Keyboard input events
-        let key_events: Vec<KeyEvent> = win.state.key_events.drain(..).collect();
-        for ev in key_events {
-            if !ev.pressed {
-                if held_key.as_ref().map_or(false, |k| k.keycode == ev.keycode) {
-                    held_key = None;
-                    repeat_timer.disarm();
+        // A release and Ctrl+C may arrive in the same Wayland dispatch. Process
+        // them in wire order, with the modifiers in effect at each event.
+        while let Some(event) = win.state.input_events.pop_front() {
+            let (pev, mods) = match event {
+                InputEvent::Key(ev) => {
+                    if !ev.pressed {
+                        if held_key.as_ref().is_some_and(|k| k.keycode == ev.keycode) {
+                            held_key = None;
+                            repeat_timer.disarm();
+                        }
+                        continue;
+                    }
+                    scheduler.note_input();
+                    let action = local_key(ev.sym, ev.fallback_sym, &ev.utf8, ev.mods, bridge.modes(),
+                        opts.config.window.windows_clipboard, selection.selected());
+                    let repeatable = matches!(action, TerminalAction::SendBytes(_) |
+                        TerminalAction::ScrollPageUp | TerminalAction::ScrollPageDown);
+                    handle_terminal_action(
+                        action, &pty_child, &mut win, &bridge, &snap, &mut selection,
+                        &mut viewport_offset, &mut font, &mut atlas, &mut cols, &mut rows,
+                        phys_w, phys_h, &opts.config, &mut force_full,
+                    )?;
+                    if repeatable && win.state.focused && ev.repeatable && win.state.repeat_rate > 0 && !ev.mods.ctrl {
+                        held_key = Some(ev);
+                        repeat_timer.arm_repeat(win.state.repeat_delay_ms, win.state.repeat_rate);
+                    }
+                    continue;
                 }
-                continue;
-            }
-            scheduler.note_input();
-            let modes = bridge.modes();
-            let action = encode_key_with_fallback(ev.sym, ev.fallback_sym, &ev.utf8, ev.mods, modes);
-            handle_terminal_action(
-                action,
-                &pty_child,
-                &mut win,
-                &bridge,
-                &snap,
-                &mut selection,
-                &mut viewport_offset,
-                &mut font,
-                &mut atlas,
-                &mut cols,
-                &mut rows,
-                phys_w,
-                phys_h,
-                &opts.config,
-                &mut force_full,
-            )?;
-            // Arm hardware-rate key repeat timer for repeatable keys
-            if win.state.focused && ev.repeatable && win.state.repeat_rate > 0 && !ev.mods.ctrl {
-                held_key = Some(ev);
-                repeat_timer.arm_repeat(win.state.repeat_delay_ms, win.state.repeat_rate);
-            }
-        }
-
-        // Pointer input events (mouse selection, scrollback, SGR reporting, middle-click paste)
-        let ptr_events: Vec<PointerEvent> = win.state.pointer_events.drain(..).collect();
-        for pev in ptr_events {
+                InputEvent::Pointer(pev, mods) => (pev, mods),
+            };
             let scale = win.state.scale_factor();
             let cw = font.metrics.cell_w.max(6) as f64;
             let ch = font.metrics.cell_h.max(10) as f64;
-            let px_to_cell = |lx: f64, ly: f64| -> (usize, usize) {
-                let px = (lx * scale - opts.config.window.padding_x as f64).max(0.0);
-                let py = (ly * scale - opts.config.window.padding_y as f64).max(0.0);
-                let c = ((px / cw) as usize).min(cols.saturating_sub(1));
-                let r = ((py / ch) as usize).min(rows.saturating_sub(1));
-                (c, r)
-            };
+            let grid_y = |y: f64| (y * scale - opts.config.window.padding_y as f64) / ch;
+            let previous = pointer_cell;
+            if let PointerEvent::Motion { x, y } = pev { pointer_xy = (x, y); }
+            let c = (((pointer_xy.0 * scale - opts.config.window.padding_x as f64) / cw) as usize).min(cols - 1);
+            let r = (grid_y(pointer_xy.1) as usize).min(rows - 1);
+            pointer_cell = GridPoint { col: c, row: r };
             match pev {
-                PointerEvent::Motion { x, y } => {
-                    let prev = px_to_cell(pointer_xy.0, pointer_xy.1);
-                    pointer_xy = (x, y);
-                    let pos = px_to_cell(x,y);
-                    if prev != pos && !win.state.modifiers.shift {
+                PointerEvent::Cancel => {
+                    mouse_button = None;
+                    if selection.dragging() { force_full |= selection.clear(); }
+                }
+                PointerEvent::Motion { y, .. } => {
+                    if selection.dragging() {
+                        let point = history_point(&snap, viewport_offset, pointer_cell);
+                        force_full |= selection.extend(&snap, point);
+                        selection.edge(grid_y(y), rows, now_ns());
+                    } else if previous != pointer_cell && !mods.shift {
                         let modes = bridge.modes();
                         if modes.contains(TerminalModes::MOUSE_MOTION)
                             || (mouse_button.is_some() && modes.contains(TerminalModes::MOUSE_DRAG)) {
-                            if let Some(seq) = encode_mouse_sgr(32 + mouse_button.unwrap_or(3),pos.0,pos.1,true,win.state.modifiers,modes) {
+                            if let Some(seq) = encode_mouse_sgr(32 + mouse_button.unwrap_or(3), c, r, true, mods, modes) {
                                 pty_child.write_all_nonblock(&seq).map_err(|e|format!("PTY motion: {e}"))?;
                             }
-                        }
-                    }
-                    if let Some(sel) = &mut selection {
-                        if sel.active {
-                            let (c, r) = px_to_cell(x, y);
-                            sel.end = GridPoint { col: c, row: r };
-                            force_full = true;
                         }
                     }
                 }
                 PointerEvent::Button { button, pressed, time_ms, .. } => {
                     scheduler.note_input();
-                    let (c, r) = px_to_cell(pointer_xy.0, pointer_xy.1);
                     let modes = bridge.modes();
-                    if !pressed { mouse_button = None; }
-                    let shift_override = win.state.modifiers.shift;
-                    if modes.contains(TerminalModes::MOUSE_REPORT) && !shift_override {
-                        let bcode = match button {
-                            272 => 0, // BTN_LEFT
-                            274 => 1, // BTN_MIDDLE
-                            273 => 2, // BTN_RIGHT
-                            _ => 0,
-                        };
+                    let bcode = match button { 272 => 0, 274 => 1, 273 => 2, _ => continue };
+                    // Finish the gesture where it started, even if Shift changed mid-drag.
+                    let report = modes.contains(TerminalModes::MOUSE_REPORT) &&
+                        if pressed { !mods.shift && !selection.dragging() } else { mouse_button == Some(bcode) };
+                    if !pressed && mouse_button == Some(bcode) { mouse_button = None; }
+                    if report {
                         if pressed { mouse_button = Some(bcode); }
-                        if let Some(seq) = encode_mouse_sgr(bcode, c, r, pressed, win.state.modifiers, modes) {
+                        if let Some(seq) = encode_mouse_sgr(bcode, c, r, pressed, mods, modes) {
                             pty_child.write_all_nonblock(&seq).map_err(|e| format!("PTY input: {e}"))?;
                         }
                     } else if button == 272 {
-                        // Left button: selection (single / double word / triple line)
-                        if pressed {
-                            if time_ms.saturating_sub(last_click_ms) < 350 {
-                                click_streak = (click_streak + 1).min(3);
-                            } else {
-                                click_streak = 1;
-                            }
-                            last_click_ms = time_ms;
-                            if click_streak == 2 {
-                                let s = Selection::select_word(&snap, r, c);
-                                let txt = s.extract_text(&snap);
-                                if !txt.is_empty() {
-                                    win.set_primary_selection(txt);
-                                }
-                                selection = Some(s);
-                            } else if click_streak >= 3 {
-                                let s = Selection::select_line(&snap, r);
-                                let txt = s.extract_text(&snap);
-                                if !txt.is_empty() {
-                                    win.set_primary_selection(txt);
-                                }
-                                selection = Some(s);
-                            } else {
-                                selection = Some(Selection {
-                                    start: GridPoint { col: c, row: r },
-                                    end: GridPoint { col: c, row: r },
-                                    active: true,
-                                });
-                            }
+                        if pressed && (cols, rows) == (snap.cols, snap.rows) {
+                            selection.press(&snap, history_point(&snap, viewport_offset, pointer_cell), time_ms);
                             force_full = true;
-                        } else if let Some(sel) = &mut selection {
-                            sel.active = false;
-                            if sel.start == sel.end && click_streak == 1 {
-                                selection = None;
-                            } else {
-                                let txt = sel.extract_text(&snap);
-                                if !txt.is_empty() {
-                                    win.set_primary_selection(txt);
-                                }
-                            }
+                        } else if !pressed && selection.dragging() {
+                            selection.release();
+                            offer_primary(&mut win, &bridge, &snap, &mut selection);
                             force_full = true;
                         }
                     } else if button == 274 && pressed {
-                        // Middle click: paste primary selection
                         win.request_primary_selection();
+                    } else if button == 273 && pressed && opts.config.window.windows_clipboard && !selection.dragging() {
+                        if selection.selected() {
+                            force_full |= copy_selection(&mut win, &bridge, &snap, &mut selection);
+                        } else {
+                            win.request_clipboard();
+                        }
                     }
                 }
                 PointerEvent::AxisVertical { value } => {
+                    if value == 0.0 { continue; }
                     scheduler.note_input();
                     let modes = bridge.modes();
-                    let (c, r) = px_to_cell(pointer_xy.0, pointer_xy.1);
-                    if modes.contains(TerminalModes::MOUSE_REPORT) && !win.state.modifiers.shift {
+                    if modes.contains(TerminalModes::MOUSE_REPORT) && !mods.shift && !selection.dragging() {
                         let bcode = if value < 0.0 { 64 } else { 65 };
-                        if let Some(seq) = encode_mouse_sgr(bcode, c, r, true, win.state.modifiers, modes) {
+                        if let Some(seq) = encode_mouse_sgr(bcode, c, r, true, mods, modes) {
                             pty_child.write_all_nonblock(&seq).map_err(|e| format!("PTY input: {e}"))?;
                         }
                     } else {
-                        let max_sb = bridge.scrollback_len();
-                        let delta = 3usize;
+                        let delta = if value < 0.0 { 3 } else { -3 };
                         let old = viewport_offset;
-                        if value < 0.0 {
-                            viewport_offset = (viewport_offset + delta).min(max_sb);
-                        } else {
-                            viewport_offset = viewport_offset.saturating_sub(delta);
-                        }
-                        if viewport_offset != old {
-                            force_full = true;
-                        }
+                        viewport_offset = old.saturating_add_signed(delta).min(snap.total_scrollback);
+                        force_full |= viewport_offset != old;
                     }
                 }
             }
+            if selection.dragging() && matches!(pev, PointerEvent::AxisVertical { .. }) {
+                force_full |= selection.extend(&snap, history_point(&snap, viewport_offset, pointer_cell));
+            }
+        }
+        if selection.tick(now_ns(), &mut viewport_offset, snap.total_scrollback) {
+            selection.extend(&snap, history_point(&snap, viewport_offset, pointer_cell));
+            force_full = true;
         }
 
         // Check BSU (?2026) synchronized output state
@@ -758,7 +720,8 @@ fn run_pty_or_interactive(opts: RunOptions) -> Result<(), String> {
         let can_draw = ending || (!matches!(&renderer, Renderer::Shm(shm) if !shm.can_render())
             && scheduler.can_commit(win.state.frame_callback_pending, now));
         if want_render && can_draw {
-            if bridge.try_pull_snapshot(&mut snap, viewport_offset, opts.config.render.bsu_timeout_ms).is_none() {
+            let old_epoch = snap.screen_epoch;
+            if !bridge.pull_interactive(&mut snap, viewport_offset, opts.config.render.bsu_timeout_ms) {
                 let started = bridge.sync_started_ns.load(Ordering::Relaxed);
                 let elapsed_ms = now_ns().saturating_sub(started) / 1_000_000;
                 if elapsed_ms < opts.config.render.bsu_timeout_ms {
@@ -767,6 +730,11 @@ fn run_pty_or_interactive(opts: RunOptions) -> Result<(), String> {
                 }
                 // Fall through to poll_fds instead of spinning when BSU starts mid-iteration.
             } else {
+                viewport_offset = snap.viewport_offset;
+                force_full |= selection.reconcile(&snap, old_epoch);
+                if selection.dragging() {
+                    force_full |= selection.extend(&snap, history_point(&snap, viewport_offset, pointer_cell));
+                }
                 let needs = force_full
                     || bg_ready_now
                     || snapshot_needs_render(&snap, prev_cursor, prev_reverse);
@@ -778,7 +746,7 @@ fn run_pty_or_interactive(opts: RunOptions) -> Result<(), String> {
                         atlas: &mut atlas,
                         palette: &palette,
                         bg: bg.as_mut(),
-                        selection,
+                        selection: selection.visible(&snap),
                         pad_x: opts.config.window.padding_x,
                         pad_y: opts.config.window.padding_y,
                         force_full,
@@ -838,7 +806,7 @@ fn run_pty_or_interactive(opts: RunOptions) -> Result<(), String> {
                         atlas: &mut atlas,
                         palette: &palette,
                         bg: bg.as_mut(),
-                        selection,
+                        selection: selection.visible(&snap),
                         pad_x: opts.config.window.padding_x,
                         pad_y: opts.config.window.padding_y,
                         force_full: false,
@@ -875,13 +843,16 @@ fn run_pty_or_interactive(opts: RunOptions) -> Result<(), String> {
             let remaining = (deadline - now).div_ceil(1_000_000) as i32;
             if timeout_ms < 0 || remaining < timeout_ms { timeout_ms = remaining; }
         }
+        if let Some(ms) = selection.timeout_ms(now_ns()) {
+            if timeout_ms < 0 || ms < timeout_ms { timeout_ms = ms; }
+        }
         let mask = win.poll_fds(&extra_fds, timeout_ms)?;
         if idle_sample.is_some() { idle_wakeups += 1; }
         if mask & 8 != 0 {
             if let Some(done) = bg.as_ref().and_then(|b|b.completion.as_ref()) { done.drain(); }
         }
         if std::mem::take(&mut win.state.repeat_cancelled) || !win.state.focused || win.state.repeat_rate == 0
-            || held_key.as_ref().is_some_and(|hk| win.state.key_events.iter().any(|e| !e.pressed && e.keycode == hk.keycode)) {
+            || held_key.as_ref().is_some_and(|hk| win.state.pending_release(hk.keycode)) {
             if held_key.take().is_some() { repeat_timer.disarm(); }
         }
         if (mask & 1) != 0 {
@@ -893,7 +864,8 @@ fn run_pty_or_interactive(opts: RunOptions) -> Result<(), String> {
                 if let Some(hk) = held_key.clone() {
                     scheduler.note_input();
                     let modes = bridge.modes();
-                    let act = encode_key_with_fallback(hk.sym, hk.fallback_sym, &hk.utf8, hk.mods, modes);
+                    let act = local_key(hk.sym, hk.fallback_sym, &hk.utf8, hk.mods, modes,
+                        opts.config.window.windows_clipboard, selection.selected());
                     handle_terminal_action(
                         act,
                         &pty_child,
@@ -1017,6 +989,23 @@ fn run_pty_or_interactive(opts: RunOptions) -> Result<(), String> {
     Ok(())
 }
 
+fn history_point(snap: &RenderSnapshot, offset: usize, point: GridPoint) -> GridPoint {
+    GridPoint { row: snap.live_top() - offset + point.row, ..point }
+}
+
+fn offer_primary(win: &mut WaylandWindow, bridge: &TerminalBridge, snap: &RenderSnapshot, selection: &mut SelectionState) {
+    if let Some(text) = selection.text(snap, &bridge.term) {
+        win.set_primary_selection(text);
+    }
+}
+
+fn copy_selection(win: &mut WaylandWindow, bridge: &TerminalBridge, snap: &RenderSnapshot, selection: &mut SelectionState) -> bool {
+    if selection.selected() && selection.text(snap, &bridge.term).is_some_and(|text| win.set_clipboard(text)) {
+        return selection.clear();
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_terminal_action(
     action: TerminalAction,
@@ -1024,7 +1013,7 @@ fn handle_terminal_action(
     win: &mut WaylandWindow,
     bridge: &TerminalBridge,
     snap: &RenderSnapshot,
-    selection: &mut Option<Selection>,
+    selection: &mut SelectionState,
     viewport_offset: &mut usize,
     font: &mut FontEngine,
     atlas: &mut GlyphAtlas,
@@ -1037,25 +1026,21 @@ fn handle_terminal_action(
 ) -> Result<(), String> {
     match action {
         TerminalAction::SendBytes(bytes) => {
-            if *viewport_offset != 0 {
-                *viewport_offset = 0;
-                *force_full = true;
-            }
+            *force_full |= selection.clear() || *viewport_offset != 0;
+            *viewport_offset = 0;
             pty.write_all_nonblock(&bytes).map_err(|e| format!("PTY input: {e}"))?;
         }
-        TerminalAction::CopyClipboard => {
-            if let Some(sel) = selection {
-                let txt = sel.extract_text(snap);
-                if !txt.is_empty() {
-                    win.set_clipboard(txt);
-                }
-            }
+        TerminalAction::SelectAll => {
+            selection.select_all(snap);
+            offer_primary(win, bridge, snap, selection);
+            *force_full = true;
         }
+        TerminalAction::ClearSelection => *force_full |= selection.clear(),
+        TerminalAction::CopyClipboard => *force_full |= copy_selection(win, bridge, snap, selection),
         TerminalAction::PasteClipboard => win.request_clipboard(),
         TerminalAction::ScrollPageUp => {
-            let max_sb = bridge.scrollback_len();
             let page = (*rows / 2).max(1);
-            *viewport_offset = (*viewport_offset + page).min(max_sb);
+            *viewport_offset = (*viewport_offset + page).min(snap.total_scrollback);
             *force_full = true;
         }
         TerminalAction::ScrollPageDown => {
@@ -1090,7 +1075,8 @@ fn handle_terminal_action(
                         phys_w.min(u16::MAX as u32) as u16,
                         phys_h.min(u16::MAX as u32) as u16,
                     );
-                    *selection = None;
+                    selection.clear();
+                    *viewport_offset = 0;
                 }
                 *force_full = true;
             }
