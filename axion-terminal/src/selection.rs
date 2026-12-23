@@ -143,7 +143,13 @@ pub(crate) struct SelectionState {
     last_click: Option<(GridPoint, u32, u8)>,
     // Share the exact bytes offered to PRIMARY with subsequent explicit copies.
     frozen: Option<Arc<String>>,
-    scroll: Option<(i32, u64)>,
+    scroll: Option<EdgeScroll>,
+}
+
+struct EdgeScroll {
+    speed: i32,
+    // At a history limit keep the pointer intent, but don't wake the event loop.
+    deadline: Option<u64>,
 }
 
 impl SelectionState {
@@ -256,26 +262,56 @@ impl SelectionState {
         }
         let speed = distance.signum() as i32 * (1 + distance.abs().min(11.0) as i32);
         // Pointer motion in the same direction must not postpone the deadline.
-        let deadline = self.scroll.filter(|(v, _)| v.signum() == speed.signum())
-            .map_or(now + 100_000_000, |(_, deadline)| deadline);
-        self.scroll = Some((speed, deadline));
+        let deadline = self.scroll.as_ref().filter(|s| s.speed.signum() == speed.signum())
+            .and_then(|s| s.deadline).unwrap_or(now + 100_000_000);
+        self.scroll = Some(EdgeScroll { speed, deadline: Some(deadline) });
     }
 
     pub fn tick(&mut self, now: u64, offset: &mut usize, max: usize) -> bool {
-        let Some((speed, deadline)) = self.scroll else { return false; };
-        if (speed > 0 && *offset >= max) || (speed < 0 && *offset == 0) {
-            self.scroll = None;
+        let Some(scroll) = &mut self.scroll else { return false; };
+        let speed = scroll.speed as isize;
+        let limit = if speed > 0 { max } else { 0 };
+        if *offset == limit {
+            scroll.deadline = None;
             return false;
         }
+        // A wheel or page key can move away from the limit without pointer motion.
+        let deadline = *scroll.deadline.get_or_insert(now + 100_000_000);
         if now < deadline { return false; }
-        *offset = offset.saturating_add_signed(speed as isize).min(max);
-        self.scroll = if (speed > 0 && *offset == max) || (speed < 0 && *offset == 0) {
-            None
-        } else { Some((speed, now + 33_000_000)) };
+        *offset = offset.saturating_add_signed(speed).min(max);
+        scroll.deadline = (*offset != limit).then_some(now + 33_000_000);
         true
     }
 
     pub fn timeout_ms(&self, now: u64) -> Option<i32> {
-        self.scroll.map(|(_, at)| at.saturating_sub(now).div_ceil(1_000_000) as i32)
+        self.scroll.as_ref()?.deadline.map(|at| at.saturating_sub(now).div_ceil(1_000_000) as i32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stationary_drag_resumes_after_wheeling_away_from_either_limit() {
+        let snap = RenderSnapshot::default();
+        for (y, limit, away) in [(-2.0, 100, 97), (26.0, 0, 3)] {
+            let mut s = SelectionState::default();
+            s.press(&snap, GridPoint { col: 4, row: 10 }, 0);
+            s.edge(y, 24, 0);
+            let mut offset = limit;
+            assert!(!s.tick(0, &mut offset, 100));
+            assert_eq!(s.timeout_ms(0), None);
+            offset = away;
+            assert!(!s.tick(1, &mut offset, 100));
+            assert_eq!(s.timeout_ms(1), Some(100));
+            assert!(s.tick(100_000_001, &mut offset, 100));
+            assert_eq!(offset, limit);
+            assert_eq!(s.timeout_ms(100_000_001), None);
+            s.release();
+            offset = away;
+            assert!(!s.tick(300_000_000, &mut offset, 100));
+            assert_eq!(s.timeout_ms(300_000_000), None);
+        }
     }
 }
