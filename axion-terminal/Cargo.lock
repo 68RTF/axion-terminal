@@ -26,7 +26,7 @@ dependencies = [
 
 [[package]]
 name = "axion-terminal"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axion-engine",
  "bytemuck",

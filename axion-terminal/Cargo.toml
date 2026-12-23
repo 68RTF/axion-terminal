@@ -1,6 +1,6 @@
 [package]
 name = "axion-terminal"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Native Linux Wayland terminal emulator powered by Axion Engine P0.3 (GLES Direct + wl_shm)"
 

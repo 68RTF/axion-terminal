@@ -2,7 +2,7 @@
 
 Нативный эмулятор терминала для Linux/Wayland на Rust с двумя бэкендами отрисовки: аппаратным GLES 3.1 (SSBO) и программным `wl_shm`. Ядро эмуляции вынесено в отдельный крейт `axion-engine` (ячейка 8 байт, `GpuStyle` 16 байт).
 
-## Текущие возможности (v0.1.0)
+## Текущие возможности
 
 - Рендеринг `gles` (direct-packed SSBO, `EGL_BUFFER_AGE` + `GL_SCISSOR_TEST` по грязным регионам) и `shm` (`wl_shm`). Режим `auto` выбирает GLES и при сбое EGL переключается на SHM.
 - Парсер VT/ANSI (CSI, OSC, DCS, APC), alternate screen, `DECSTBM`, synchronized output (`?2026`), reflow при ресайзе, `SGR 38/48/58` (256-color и 24-bit TrueColor, включая форму `58:2::r:g:b`), гиперссылки `OSC 8`.
@@ -10,6 +10,8 @@
 - Wayland-протоколы: `xdg_wm_base`, `xdg_decoration_manager_v1`, `wp_fractional_scale_v1`, `wp_viewporter` (с целочисленным fallback через `set_buffer_scale`), `wp_presentation`, `zwp_primary_selection_device_manager_v1`.
 - Ввод: XKB с остановкой key-repeat при `wl_keyboard.leave`, fallback на группу 0 (латиница) для `Ctrl`-сочетаний на нелатинской раскладке (`Ctrl+C`, `Ctrl+Shift+C/V`, масштаб).
 - Выделение мышью, прокрутка scrollback, SGR-режим мыши, вставка средней кнопкой.
+- Чтобы выделить текст за пределами окна, удерживайте левую кнопку мыши и ведите указатель за верхний или нижний край. `Ctrl+Shift+A` выделяет всю доступную историю, `Esc` снимает выделение.
+- По умолчанию `Ctrl+C` копирует выделенный текст. Без выделения сочетание передаётся программе. `Ctrl+V` вставляет текст на основном экране. Чтобы отключить эти сочетания и копирование или вставку правой кнопкой мыши, задайте `windows_clipboard = false` в секции `[window]`.
 - Локальные сочетания: `Ctrl+Shift+C` (копировать), `Ctrl+Shift+V` (вставить), `Shift+PgUp` / `Shift+PgDn` (прокрутка), `Ctrl++` / `Ctrl+=` / `Ctrl+-` / `Ctrl+0` (масштаб).
 - Фоновое изображение (PNG/JPEG/WebP) с асинхронным декодированием и проверкой размеров заголовка до полного чтения.
 - В простое event loop не держит активных таймеров (`timeout_ms = -1`, 0 кадров).
@@ -172,6 +174,6 @@ hybrid_shm_bootstrap = false
 
 ## Status / License
 
-Версия `v0.1.0` (`axion-engine` `0.1.0`, `axion-terminal` `0.1.0`).
+Версия `v0.1.1` (`axion-engine` `0.1.0`, `axion-terminal` `0.1.1`). [История изменений](docs/CHANGELOG.md).
 
 Лицензия: MIT ([LICENSE](LICENSE)).
