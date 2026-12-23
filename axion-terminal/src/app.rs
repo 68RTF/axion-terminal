@@ -14,7 +14,7 @@ use crate::background::AsyncBackground;
 use crate::color::Palette;
 use crate::config::{AppConfig, BackgroundConfig, SchedulingPolicy};
 use crate::font::FontEngine;
-use crate::input::{encode_focus, local_key, encode_mouse_sgr, encode_paste, TerminalAction};
+use crate::input::{alternate_wheel, encode_focus, local_key, encode_mouse_sgr, encode_paste, TerminalAction};
 use crate::pty::PtyChild;
 use crate::reference::render_reference_rgba;
 use crate::renderer::{RenderFrameParams, Renderer};
@@ -662,11 +662,14 @@ fn run_pty_or_interactive(opts: RunOptions) -> Result<(), String> {
                     if value == 0.0 { continue; }
                     scheduler.note_input();
                     let modes = bridge.modes();
-                    if modes.contains(TerminalModes::MOUSE_REPORT) && !mods.shift && !selection.dragging() {
+                    let local = mods.shift || selection.dragging();
+                    if modes.contains(TerminalModes::MOUSE_REPORT) && !local {
                         let bcode = if value < 0.0 { 64 } else { 65 };
                         if let Some(seq) = encode_mouse_sgr(bcode, c, r, true, mods, modes) {
                             pty_child.write_all_nonblock(&seq).map_err(|e| format!("PTY input: {e}"))?;
                         }
+                    } else if let Some(seq) = alternate_wheel(modes, local, value < 0.0) {
+                        pty_child.write_all_nonblock(&seq).map_err(|e| format!("PTY input: {e}"))?;
                     } else {
                         let delta = if value < 0.0 { 3 } else { -3 };
                         let old = viewport_offset;

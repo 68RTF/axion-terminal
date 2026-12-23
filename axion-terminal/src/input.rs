@@ -205,6 +205,27 @@ pub fn local_key(
     encode_key_with_fallback(sym, fallback, utf8, mods, modes)
 }
 
+/// Match the three-line wheel step with one PTY write in fullscreen programs.
+pub(crate) fn alternate_wheel(modes: TerminalModes, local: bool, up: bool) -> Option<[u8; 9]> {
+    if local || !modes.contains(TerminalModes::ALT_SCREEN) || modes.contains(TerminalModes::MOUSE_REPORT) {
+        return None;
+    }
+    let prefix = if modes.contains(TerminalModes::APP_CURSOR_KEYS) { b'O' } else { b'[' };
+    let key = if up { b'A' } else { b'B' };
+    Some([0x1b, prefix, key, 0x1b, prefix, key, 0x1b, prefix, key])
+}
+
+#[test]
+fn alternate_wheel_respects_cursor_mode_and_local_selection() {
+    let alt = TerminalModes::ALT_SCREEN;
+    assert_eq!(alternate_wheel(alt, false, true), Some(*b"\x1b[A\x1b[A\x1b[A"));
+    assert_eq!(alternate_wheel(alt | TerminalModes::APP_CURSOR_KEYS, false, false),
+        Some(*b"\x1bOB\x1bOB\x1bOB"));
+    assert_eq!(alternate_wheel(alt, true, true), None);
+    assert_eq!(alternate_wheel(alt | TerminalModes::MOUSE_REPORT, false, true), None);
+    assert_eq!(alternate_wheel(TerminalModes::empty(), false, true), None);
+}
+
 fn arrow_seq(letter: u8, m: u8, app_cursor: bool) -> Vec<u8> {
     if m > 1 {
         format!("\x1b[1;{m}{}", letter as char).into_bytes()
